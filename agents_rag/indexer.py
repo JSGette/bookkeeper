@@ -231,6 +231,20 @@ def _mtime_changed_files(old_mtimes: dict[str, float], new_mtimes: dict[str, flo
 # Chunk metadata helpers
 # ---------------------------------------------------------------------------
 
+def _is_session_transcript(path: str) -> bool:
+    return path.replace("\\", "/").startswith("sessions/")
+
+
+def _defer_changed_transcript(path: str, deferred: set[str]) -> bool:
+    """A transcript rewritten mid-pass stays on its previous checkpoint."""
+    if not _is_session_transcript(path):
+        return False
+    if path not in deferred:
+        log.warning("Skipping transcript that changed while indexing: %s", path)
+    deferred.add(path)
+    return True
+
+
 def _chunk_to_meta(c: Chunk) -> dict:
     meta: dict = {
         "source": c.source,
@@ -259,6 +273,7 @@ def _persist_chunks_to_db(
     embedding_space: str | None = None,
     expected_hashes: dict | None = None,
     snapshots: dict[str, str] | None = None,
+    deferred: set[str] | None = None,
 ) -> None:
     """Write chunks and their source documents into the DB."""
     root = Path(os.path.expanduser(source_cfg.path))
@@ -275,6 +290,8 @@ def _persist_chunks_to_db(
             raw = full_path.read_bytes()
             content = snapshots[rel_path] if snapshots is not None else raw.decode("utf-8")
             if expected_hashes and hashlib.sha256(raw).hexdigest() != expected_hashes[rel_path]:
+                if deferred is not None and _defer_changed_transcript(rel_path, deferred):
+                    continue
                 raise ValueError(f"Source changed while indexing: {rel_path}")
         except OSError as exc:
             raise ValueError(f"Cannot read source: {full_path}") from exc
@@ -354,9 +371,12 @@ def reindex_source(
     count, limit = embedding_token_budget() if changed else (None,None)
     chunks = []
     snapshots = {}
+    deferred: set[str] = set()
     for path in sorted(changed):
         raw = files[path].read_bytes()
         if hashlib.sha256(raw).hexdigest() != hashes[path]:
+            if _defer_changed_transcript(path, deferred):
+                continue
             raise ValueError(f"Source changed while indexing: {path}")
         observed_content = raw.decode("utf-8")
         snapshots[path] = observed_content
@@ -382,22 +402,41 @@ def reindex_source(
         vectors = embed_texts([c.embedding_text for c in chunks])
         space = db.register_embedding_space(conn,embedding_profile(),vectors.shape[1])
         _persist_chunks_to_db(conn,source_cfg,chunks,vectors,metadata,use_gemma=use_gemma,
-                              embedding_space=space,expected_hashes=hashes,snapshots=snapshots)
+                              embedding_space=space,expected_hashes=hashes,snapshots=snapshots,
+                              deferred=deferred)
+    # A transcript already committed keeps the hash of those bytes. Reverting the
+    # checkpoint after a later rewrite would hide that revision from the next pass.
+    persisted = {c.path for c in chunks} - deferred
     # Empty/deleted documents lose only their live projection; immutable revisions survive.
     with db.transaction(conn):
         # Empty/filtered files also need a verified snapshot before deletion or checkpointing.
         for path in changed:
             if hashlib.sha256(files[path].read_bytes()).hexdigest() != hashes[path]:
+                if path in persisted and _is_session_transcript(path):
+                    continue
+                if _defer_changed_transcript(path, deferred):
+                    continue
                 raise ValueError(f"Source changed while indexing: {path}")
         for path in removed:
             relative = path.replace("\\", "/")
             if relative not in observed_paths and (root / relative).exists():
                 raise ValueError(f"Removed source reappeared while indexing: {path}")
         represented = {c.path for c in chunks}
-        for path in removed | (changed - represented):
+        for path in (removed | (changed - represented)) - deferred:
             conn.execute("DELETE FROM documents WHERE source=? AND path=?", (source_cfg.name,path))
+        checkpoint_hashes = dict(hashes)
+        checkpoint_mtimes = dict(mtimes)
+        old_mtimes = state.get("mtimes") or {}
+        for path in deferred:
+            if path in old_hashes:
+                checkpoint_hashes[path] = old_hashes[path]
+                if path in old_mtimes:
+                    checkpoint_mtimes[path] = old_mtimes[path]
+            else:
+                checkpoint_hashes.pop(path, None)
+                checkpoint_mtimes.pop(path, None)
         save_source_state(conn,source_cfg.name,{
-            "content_hashes": hashes, "mtimes": mtimes,
+            "content_hashes": checkpoint_hashes, "mtimes": checkpoint_mtimes,
             "pipeline": pipeline, "embedding_profile": embedding_profile(),
             "commit_hash": _git_head(str(root)) if (root / ".git").exists() else None,
             "indexed_at": db._now(),

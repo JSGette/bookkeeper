@@ -1,6 +1,7 @@
 """Failure and restart regressions for evidence, index state and legacy identities."""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -172,6 +173,114 @@ def test_file_changed_between_scan_and_snapshot_never_checkpoints_or_deletes(
     metadata, _, changed = indexer.reindex_source(cfg, tmp_db, use_gemma=False)
     assert changed is True and metadata
     assert db.get_document_content(tmp_db, cfg.name, "a.md") == original
+
+
+def test_changed_session_transcript_is_skipped_and_retries_when_stable(
+    tmp_path, tmp_db, offline_indexer, monkeypatch,
+):
+    root, cfg = _source(tmp_path)
+    keep = root / "keep.md"
+    session = root / "sessions" / "moving.md"
+    session.parent.mkdir()
+    keep.write_text("keep original\n", encoding="utf-8")
+    session.write_text("session original\n", encoding="utf-8")
+    indexer.reindex_source(cfg, tmp_db, use_gemma=False)
+    original_state = db.load_source_state(tmp_db, cfg.name)
+    original_hash = original_state["content_hashes"]["sessions/moving.md"]
+    original_pipeline = original_state["pipeline"]
+    fresh = root / "sessions" / "new.md"
+    fresh.write_text("new session\n", encoding="utf-8")
+    keep.write_text("keep updated\n", encoding="utf-8")
+    cfg.max_chunk_tokens = 256
+
+    def edit_after_scan():
+        session.write_text("session torn\n", encoding="utf-8")
+        fresh.write_text("new torn\n", encoding="utf-8")
+        return len, 2048
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(indexer, "embedding_token_budget", edit_after_scan)
+        metadata, _, changed = indexer.reindex_source(cfg, tmp_db, use_gemma=False)
+
+    assert changed is True
+    assert db.get_document_content(tmp_db, cfg.name, "keep.md") == "keep updated\n"
+    assert db.get_document_content(tmp_db, cfg.name, "sessions/moving.md") == "session original\n"
+    assert db.get_document_content(tmp_db, cfg.name, "sessions/new.md") is None
+    state = db.load_source_state(tmp_db, cfg.name)
+    assert state["content_hashes"]["sessions/moving.md"] == original_hash
+    assert "sessions/new.md" not in state["content_hashes"]
+    assert state["pipeline"] != original_pipeline
+    assert all("session torn" not in item["text"] and "new torn" not in item["text"] for item in metadata)
+    assert not tmp_db.in_transaction
+
+    session.write_text("session stable\n", encoding="utf-8")
+    fresh.write_text("new stable\n", encoding="utf-8")
+    _, _, changed = indexer.reindex_source(cfg, tmp_db, use_gemma=False)
+    assert changed is True
+    assert db.get_document_content(tmp_db, cfg.name, "sessions/moving.md") == "session stable\n"
+    assert db.get_document_content(tmp_db, cfg.name, "sessions/new.md") == "new stable\n"
+    retried = db.load_source_state(tmp_db, cfg.name)["content_hashes"]
+    assert retried["sessions/moving.md"] != original_hash
+    assert "sessions/new.md" in retried
+
+
+def test_session_transcript_changed_during_embed_is_not_checkpointed(
+    tmp_path, tmp_db, offline_indexer, monkeypatch,
+):
+    root, cfg = _source(tmp_path)
+    keep = root / "keep.md"
+    session = root / "sessions" / "moving.md"
+    session.parent.mkdir()
+    keep.write_text("keep original\n", encoding="utf-8")
+    session.write_text("session original\n", encoding="utf-8")
+    indexer.reindex_source(cfg, tmp_db, use_gemma=False)
+    original_hash = db.load_source_state(tmp_db, cfg.name)["content_hashes"]["sessions/moving.md"]
+    keep.write_text("keep updated\n", encoding="utf-8")
+    cfg.max_chunk_tokens = 256
+
+    def embed_and_edit(texts):
+        session.write_text("session torn\n", encoding="utf-8")
+        return np.ones((len(texts), 3), dtype=np.float32)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(indexer, "embed_texts", embed_and_edit)
+        indexer.reindex_source(cfg, tmp_db, use_gemma=False)
+
+    assert db.get_document_content(tmp_db, cfg.name, "keep.md") == "keep updated\n"
+    assert db.get_document_content(tmp_db, cfg.name, "sessions/moving.md") == "session original\n"
+    assert db.load_source_state(tmp_db, cfg.name)["content_hashes"]["sessions/moving.md"] == original_hash
+    assert not tmp_db.in_transaction
+
+
+def test_persisted_session_transcript_keeps_written_hash_if_disk_moves_again(
+    tmp_path, tmp_db, offline_indexer, monkeypatch,
+):
+    root, cfg = _source(tmp_path)
+    session = root / "sessions" / "moving.md"
+    session.parent.mkdir()
+    original = "session original\n"
+    intermediate = "session intermediate\n"
+    session.write_text(original, encoding="utf-8")
+    indexer.reindex_source(cfg, tmp_db, use_gemma=False)
+    session.write_text(intermediate, encoding="utf-8")
+    intermediate_hash = hashlib.sha256(intermediate.encode()).hexdigest()
+    real_persist = indexer._persist_chunks_to_db
+
+    def persist_then_revert(*args, **kwargs):
+        real_persist(*args, **kwargs)
+        session.write_text(original, encoding="utf-8")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(indexer, "_persist_chunks_to_db", persist_then_revert)
+        indexer.reindex_source(cfg, tmp_db, use_gemma=False)
+
+    assert db.get_document_content(tmp_db, cfg.name, "sessions/moving.md") == intermediate
+    assert db.load_source_state(tmp_db, cfg.name)["content_hashes"]["sessions/moving.md"] == intermediate_hash
+
+    _, _, changed = indexer.reindex_source(cfg, tmp_db, use_gemma=False)
+    assert changed is True
+    assert db.get_document_content(tmp_db, cfg.name, "sessions/moving.md") == original
+    assert not tmp_db.in_transaction
 
 
 @pytest.mark.parametrize("transient", ["", "short temporary write\n"])
