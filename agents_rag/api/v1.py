@@ -1,4 +1,4 @@
-"""One scope per local process. No network listener, indexing or model calls."""
+"""One scope per local process. Optional explicit local dreaming, no network listener."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import db
+from . import dreaming
 
 MAX_FRAME = 1 << 20
 Digest = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
@@ -43,6 +44,18 @@ class Evidence(Input):
     offset: int = Field(default=0, ge=0, le=2**31 - 1)
 
 
+class Session(Input):
+    op: Literal["session_append"]
+    origin: Literal["build", "chat"]
+    session_id: str = Field(pattern="^[a-f0-9]{32}$")
+    milestone: int = Field(ge=1, le=2**63 - 1)
+    content: str = Field(min_length=1, max_length=1200)
+
+
+class Dream(Input):
+    op: Literal["memory_generate"]
+
+
 class Preview(Input):
     op: Literal["memory_preview"]
     kind: Kind
@@ -61,7 +74,9 @@ class Decision(Input):
 class Request(Input):
     version: Literal[1]
     request_id: str = Field(pattern="^[a-f0-9]{32}$")
-    command: Annotated[Query | Evidence | Preview | Decision, Field(discriminator="op")]
+    command: Annotated[
+        Query | Evidence | Preview | Decision | Session | Dream, Field(discriminator="op")
+    ]
 
 
 class Conflict(ValueError):
@@ -107,6 +122,13 @@ PROPOSALS = """CREATE TABLE IF NOT EXISTS bk_memory_previews_v1 (
 )"""
 
 
+SESSIONS = """CREATE TABLE IF NOT EXISTS bk_sessions_v1 (
+    scope TEXT NOT NULL, request_id TEXT NOT NULL, intent TEXT NOT NULL,
+    evidence TEXT NOT NULL, processed TEXT,
+    PRIMARY KEY(scope,request_id)
+)"""
+
+
 class MemoryService:
     """Use a dedicated Bookkeeper connection and a service-configured source."""
 
@@ -123,6 +145,139 @@ class MemoryService:
         ).fetchone()
         if checksum != (hashlib.sha256(db._EVIDENCE_SCHEMA.encode()).hexdigest(),):
             raise Conflict("IncompatibleProfile")
+
+    def append(self, cmd, key):
+        if not cmd.content.strip() or UNSAFE.search(cmd.content):
+            raise Conflict("InvalidDraft")
+        intent = digest(cmd.model_dump())
+        row = self.conn.execute(
+            "SELECT intent,evidence FROM bk_sessions_v1 WHERE scope=? AND request_id=?",
+            (self.scope, key),
+        ).fetchone()
+        if row:
+            if row[0] != intent:
+                raise Conflict("IdempotencyConflict")
+            evidence = row[1]
+        else:
+            path = f"switchyard://{self.scope}/{cmd.origin}/{cmd.session_id}/{cmd.milestone}-{key}"
+            if db.get_document_id(self.conn, self.scope, path) is not None:
+                raise Conflict("IdempotencyConflict")
+            metadata = cmd.model_dump(exclude={"content", "op"})
+            document = db.upsert_document(
+                self.conn,
+                self.scope,
+                path,
+                f"Switchyard {cmd.origin} {cmd.milestone}",
+                "",
+                cmd.content,
+                metadata=metadata,
+            )
+            revision = self.conn.execute(
+                "SELECT revision_id FROM documents WHERE id=?", (document,)
+            ).fetchone()[0]
+            evidence = db._record_segment(self.conn, revision, cmd.content, metadata)
+            self.conn.execute(
+                "INSERT INTO bk_sessions_v1(scope,request_id,intent,evidence) VALUES(?,?,?,?)",
+                (self.scope, key, intent, evidence),
+            )
+        return {"receipt": {"request_id": key, "evidence_id": evidence}}
+
+    def sessions(self):
+        self.conn.execute(SESSIONS)
+        self.conn.execute("""CREATE INDEX IF NOT EXISTS bk_sessions_ready_v1
+            ON bk_sessions_v1(scope) WHERE processed IS NULL""")
+
+    def source(self):
+        # Resolve the revision first so documents can use its (source, path)
+        # unique index even when many newer sessions have been withdrawn.
+        available = db.deprecation_filter(self.conn, "r")
+        return self.conn.execute(
+            f"""SELECT s.request_id,e.id,e.text FROM bk_sessions_v1 s
+            JOIN evidence_segments e ON s.evidence=e.id
+            JOIN document_revisions r ON r.id=e.revision_id AND r.source=s.scope
+            WHERE s.scope=? AND s.processed IS NULL AND {available}
+            AND EXISTS(SELECT 1 FROM documents d WHERE d.source=r.source
+                       AND d.path=r.path AND d.revision_id=r.id)
+            ORDER BY s.rowid DESC LIMIT 1""",
+            (self.scope,),
+        ).fetchone()
+
+    def still_pending(self, key):
+        row = self.conn.execute(
+            """SELECT body,request_id FROM bk_memory_previews_v1
+            WHERE scope=? AND digest=? AND decision IS NULL""",
+            (self.scope, key),
+        ).fetchone()
+        if not row:
+            return False
+        try:
+            self.recheck(json.loads(row[0]), row[1], key)
+        except Conflict:
+            return False
+        return True
+
+    def dream(self):
+        model = dreaming.selected()
+        with db._write_lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute(PROPOSALS)
+            result = self.plan()
+            source = None
+            if model == "off":
+                status = "Generation disabled"
+            elif len(result["proposals"]) == 8:
+                status = "Review pending maintenance first"
+            else:
+                self.sessions()
+                source = self.source()
+                status = "No new session evidence"
+            if source is None:
+                result["generation"] = {"model": model, "status": status}
+                return result
+
+        # Inference holds neither the SQLite writer nor the process lock.
+        item, info = dreaming.suggest(model, source[2])
+        result["generation"] = info
+        consume = "model_digest" in info
+        with db._write_lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE" if consume else "BEGIN")
+            # A concurrent reviewer may have decided or invalidated a maintenance
+            # proposal, even when inference failed. Recheck only the original set.
+            result["proposals"] = [
+                p for p in result["proposals"] if self.still_pending(p["digest"])
+            ]
+            if not consume:
+                return result
+            key, evidence, _ = source
+            if self.source() != source:
+                info["status"] = "Session evidence changed"
+                return result
+            marker = "abstained"
+            if item:
+                draft = Preview(
+                    op="memory_preview",
+                    kind=item.kind,
+                    content=item.content,
+                    evidence_ids=(evidence,),
+                )
+                if UNSAFE.search(item.content):
+                    info["status"] = "Invalid model response"
+                    return result
+                body = self.proposal(draft)
+                body["generation"] = {
+                    "model": model,
+                    "model_digest": info["model_digest"],
+                    "quote": item.quote,
+                }
+                proposal = self.stage(body)
+                if proposal:
+                    result["proposals"].insert(0, proposal)
+                marker = digest([body, None])
+            self.conn.execute(
+                "UPDATE bk_sessions_v1 SET processed=? WHERE scope=? AND request_id=?",
+                (marker, self.scope, key),
+            )
+        return result
 
     def evidence_page(self, cmd):
         row = self.conn.execute(
@@ -150,7 +305,9 @@ class MemoryService:
         spans = []
         for key in ids:
             row = self.conn.execute(
-                f"""SELECT r.path, r.id, substr(e.text,1,400), length(e.text)>400 OR instr(e.text,char(0))>0,
+                f"""SELECT r.path, r.id,
+                 substr(e.text,1,CASE WHEN r.path LIKE 'switchyard://%' THEN 1200 ELSE 400 END),
+                 length(e.text), instr(e.text,char(0))>0,
                  EXISTS(SELECT 1 FROM documents d WHERE d.source=r.source AND d.path=r.path
                      AND d.revision_id=r.id) AND {available}
                  FROM evidence_segments e JOIN document_revisions r ON e.revision_id=r.id
@@ -165,8 +322,8 @@ class MemoryService:
                     "path": row[0][:512],
                     "revision": row[1],
                     "excerpt": row[2],
-                    "truncated": bool(row[3]),
-                    "current": bool(row[4]),
+                    "truncated": row[3] > len(row[2]) or bool(row[4]),
+                    "current": bool(row[5]),
                 }
             )
         return spans
@@ -344,6 +501,8 @@ class MemoryService:
     def recheck(self, body, request_id, key):
         draft = Preview.model_validate_json(json.dumps(body["draft"]))
         refreshed = self.proposal(draft, body["status"], body["keeper"])
+        if "generation" in body:
+            refreshed["generation"] = body["generation"]
         if refreshed != body or digest([refreshed, request_id]) != key:
             raise Conflict("PreviewChanged")
         return draft, refreshed
@@ -387,6 +546,10 @@ class MemoryService:
         if command.decision == "accept":
             body = json.loads(row[0])
             draft, refreshed = self.recheck(body, row[1], command.digest)
+            if "generation" in body:
+                receipt["generation"] = {
+                    k: v for k, v in body["generation"].items() if k != "quote"
+                }
             old = refreshed["before"] or {}
             receipt.update(
                 db.save_memory(
@@ -413,12 +576,22 @@ class MemoryService:
         cmd = request.command
         if self.conn.in_transaction:
             raise Conflict("ConnectionInUse")
+        if isinstance(cmd, Dream):
+            return {"scope": self.scope, **self.dream()}
         with db._write_lock, self.conn:
-            write = cmd.op in ("memory_preview", "memory_dream", "memory_decide")
+            write = cmd.op in (
+                "session_append",
+                "memory_preview",
+                "memory_dream",
+                "memory_decide",
+            )
             self.conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             if write:
                 self.conn.execute(PROPOSALS)
-            if isinstance(cmd, Preview):
+            if isinstance(cmd, Session):
+                self.sessions()
+                result = self.append(cmd, request.request_id)
+            elif isinstance(cmd, Preview):
                 result = self.preview(cmd, request.request_id)
             elif isinstance(cmd, Evidence):
                 result = self.evidence_page(cmd)
@@ -432,7 +605,10 @@ class MemoryService:
                         "memory_v1",
                         "dream_preview_v1",
                         "memory_evidence_v1",
-                    ]
+                        "session_append",
+                        "memory_generate",
+                    ],
+                    "dream_model": dreaming.selected(),
                 }
             elif cmd.op == "memory_pending":
                 result = self.pending()
@@ -452,7 +628,11 @@ class MemoryService:
                 notes = [
                     item for item in page if len(serialize(item)) <= MAX_FRAME // 32
                 ]
-                result = {"notes": notes, "evidence": self.evidence(ids)}
+                result = {
+                    "notes": notes,
+                    "evidence": self.evidence(ids),
+                    "dream_model": dreaming.selected(),
+                }
                 if len(notes) < len(page):
                     result["skipped"] = len(page) - len(notes)
             return {"scope": self.scope, **result}

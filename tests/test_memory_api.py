@@ -88,7 +88,8 @@ def test_preview_is_inert_and_receipt_survives_reopen(profile, tmp_path):
         assert not again.execute(request("pending"))["proposals"]
 
 
-def test_request_key_and_scope(profile):
+def test_request_key_and_scope(profile, monkeypatch):
+    monkeypatch.setenv("SWITCHYARD_DREAM_MODEL", "off")
     api, evidence = profile
     key = uuid4().hex
     draft = stage(api, evidence, key=key)
@@ -103,6 +104,7 @@ def test_request_key_and_scope(profile):
     assert not other.execute(request("pending"))["proposals"]
     assert other.execute(request("list")) == {
         "scope": "other",
+        "dream_model": "off",
         "evidence": [],
         "notes": [],
     }

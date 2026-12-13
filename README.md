@@ -57,8 +57,8 @@ Transcript updates → durable ingestion jobs → atomic evidence + checkpoint c
 ## Local memory API v1
 
 [Switchyard](https://github.com/JSGette/ws-tools/tree/switchyard) can use
-`agents_rag.api.v1` without FastMCP startup, model loading or a network listener.
-This API covers memory review. Transcript ingestion, semantic retrieval and
+`agents_rag.api.v1` without FastMCP startup or a network listener.
+This API covers memory review and opt-in session excerpts. Full transcript ingestion, semantic retrieval and
 scheduled consolidation remain outside this interface.
 
 A trusted local service starts the installed Bookkeeper Python interpreter
@@ -76,20 +76,23 @@ profile directory must be trusted. No new tools are registered on MCP.
 Replies carry the same version and ID plus a scoped `result` or an `error` code.
 A stdio `Busy` error means SQLite could not acquire the lock in time. Retry
 with the same request ID after a delay. Diagnostics go to stderr.
-Python clients can construct `Request` with `Query`, `Evidence`, `Preview` or `Decision`
-and call `MemoryService(connection, scope).execute(request)` on a dedicated
-idle connection. Pass a tuple for `Preview.evidence_ids` in Python and an
+Python clients can construct `Request` with `Query`, `Evidence`, `Preview`,
+`Decision`, `Session` or `Dream` and call
+`MemoryService(connection, scope).execute(request)` on a dedicated idle
+connection. Pass a tuple for `Preview.evidence_ids` in Python and an
 array in JSON. Use a current profile with a matching migration checksum.
 The first review operation adds `bk_memory_previews_v1` transactionally.
 The original metadata schema and legacy tools remain compatible.
 
 | Operation | Behavior |
 | --- | --- |
-| `memory_info` | Returns `memory_v1`, `dream_preview_v1` and `memory_evidence_v1` capabilities. |
+| `memory_info` | Returns the configured model tag and supported capabilities. |
 | `memory_list` | Lists up to 20 latest memory records and 20 current evidence excerpts from the selected source. Records over 32 KiB are skipped and counted. |
 | `memory_evidence` | Read a segment by `id`, including historical evidence in this scope. Start at `offset` 0 and concatenate `text` pages until `next_offset` is null. Offsets count Unicode code points. Each page contains up to 16,384 code points. |
 | `memory_preview` | Stages a kind, content of up to 2,000 characters and one to eight distinct current evidence IDs. For edits include both `memory_id` and `expected_revision`. A current source can restore a `conflicted` note to `active` even with unchanged text. Other inactive notes return `MemoryNotActive`. Retry with the same request ID and content. |
 | `memory_dream` | Scans the latest active revisions newest first in batches of 100 until it finds eight proposals or reaches the end. Stale evidence suggests `conflicted`. Exact duplicates suggest `superseded`, retaining the newest identical revision. Equal text with different evidence or validity stays separate. |
+| `session_append` | Append one session milestone as evidence. Supply `origin` (build or chat), `session_id` (32 lowercase hex digits), a positive integer `milestone` and `content` (1–1,200 characters). Retry the identical payload with the same request ID to obtain the original evidence ID. |
+| `memory_generate` | Run the maintenance rules and, if space remains, generate one new preview from the most recent unprocessed session excerpt. Returns the model tag and status even when generation is skipped. |
 | `memory_pending` | Returns up to eight newest proposals that still pass acceptance checks. `total` counts all undecided proposals and `stale` counts those currently hidden. A hidden proposal can still be rejected by digest. |
 | `memory_decide` | Supply `digest` and `decision` of `accept` or `reject`. Accept rechecks the original version, evidence, and any retained duplicate. A transaction commits one unverified revision and the receipt together. |
 
@@ -113,8 +116,34 @@ path-only flags still apply to all matches. Editing a legacy flag for one
 source preserves it on other currently indexed matches. Start the updated
 server to install the additive table and evidence index on existing profiles.
 
+### Session evidence and local dreaming
+
+`session_append` installs `bk_sessions_v1` on demand. A transaction stores
+a virtual `switchyard://` document, revision, evidence segment and scoped
+receipt. Reusing an ID with different content fails. The excerpt is stored
+as plaintext and can appear in evidence lists. It is not embedded or promoted
+to an active memory automatically. Revoking a source hides it from generation.
+Use a dedicated source outside automated directory reconciliation.
+
+Only `memory_generate` contacts Ollama on `127.0.0.1:11434`. Use a trusted
+local installation with cloud features disabled. The model must already be
+installed. No pull, external provider, tool use or background scheduling.
+`SWITCHYARD_DREAM_MODEL` selects a local tag or `off`. See
+[model selection and evaluation](docs/dreaming.md) for defaults and limits.
+
+The planner releases the SQLite writer before inference. After inference it
+rechecks the original maintenance proposals, omitting decided or stale items
+even if the model call failed. For a valid suggestion the second transaction
+checks that the evidence is still current, stages a single unverified preview
+and marks its source processed. A valid abstention also consumes the excerpt.
+Invalid output, insufficient free memory and offline models leave it eligible
+for retry. Rejected proposals stay rejected. The quote must match the source
+exactly. Check that the quote actually supports the proposed claim before
+accepting. The preview includes model tag, manifest digest and quote. Acceptance
+retains the model identity in the receipt.
+
 After `pip install -e ".[test]"`, run
-`python -m pytest -q tests/test_memory_api.py tests/test_memory.py` and
+`python -m pytest -q tests/test_memory_api.py tests/test_memory.py tests/test_dreaming.py` and
 `python benchmark_memory.py --samples 30` from the checkout. The benchmark
 times the in-process planner on 100 synthetic notes, including shared 4 MiB
 sources. The duplicate scenario stages eight new proposals per sample after
