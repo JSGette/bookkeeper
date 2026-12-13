@@ -468,6 +468,21 @@ def test_deep_review_and_independent_progress(api, deep):
     assert single["draft"]["evidence_ids"] == ids[1:]
 
 
+def test_legacy_recheck_cannot_accept_deep_citations(api, deep):
+    from agents_rag.api.v1 import Preview
+
+    [preview] = api.execute(request("generate", tier="deep"))["proposals"]
+    assert api.pending()["proposals"] == [preview]
+    key = preview.pop("digest")
+    # Pre-Deep services rebuild the draft and copy generation unchanged.
+    # Only a mismatch outside generation prevents them logging the quotes.
+    legacy = api.proposal(Preview.model_validate_json(json.dumps(preview["draft"])))
+    legacy["generation"] = preview["generation"]
+    assert preview != legacy
+    assert preview == {**legacy, "requires": "deep_dream_v1"}
+    assert "citations" not in decide(api, {"digest": key})["generation"]
+
+
 def test_deep_respects_config_and_scope(api, local, monkeypatch):
     responses, calls = local
     monkeypatch.delenv("SWITCHYARD_DEEP_MODEL", raising=False)
