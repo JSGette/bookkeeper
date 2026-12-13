@@ -437,6 +437,16 @@ def deep(api, local, monkeypatch):
     return responses, calls, ids
 
 
+def test_oversized_model_metadata_leaves_both_queues_retryable(api, deep):
+    responses, calls, _ = deep
+    responses["tags"]["models"][0]["size"] = 10**500
+    for tier in ("dream", "deep"):
+        result = api.execute(request("generate", tier=tier))
+        assert result["generation"]["status"] == "Invalid model metadata"
+    assert api.source() and len(api.sources(deep=True)) == 2
+    assert all(name == "tags" for name, _ in calls)
+
+
 def test_deep_review_and_independent_progress(api, deep):
     responses, calls, ids = deep
     info = api.execute(request("info"))
