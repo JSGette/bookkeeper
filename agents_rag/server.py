@@ -646,26 +646,30 @@ def create_app(config_override: dict | None = None) -> FastMCP:
         return json.dumps({"queued":len(pending)})
 
     @mcp.tool
-    def deprecate_doc(path: str, reason: str = "", undeprecate: bool = False) -> str:
+    def deprecate_doc(path: str, reason: str = "", undeprecate: bool = False,
+                      source: str | None = None) -> str:
         """Mark a document as outdated so it is flagged as historical context in future queries.
 
         Args:
             path: Document path as it appears in query results (e.g. "datadog-agent/plans/go-module-bazel-migration-plan.md").
             reason: Why the doc is outdated (e.g. "dependency cycles were resolved in PR #1234").
             undeprecate: Set to true to remove the deprecation flag and restore the doc to normal status.
+            source: Source name, required when multiple documents share a path.
         """
-        if undeprecate:
-            removed = db.remove_deprecated(conn, path)
-            searcher._deprecated = db.load_deprecated(conn)
-            if removed:
-                return json.dumps({"status": "restored", "path": path})
-            return json.dumps({"status": "not_found", "path": path, "message": "Doc was not deprecated."})
-
-        if not reason:
+        if not undeprecate and not reason:
             return json.dumps({"error": "A reason is required when deprecating a doc."})
 
-        db.save_deprecated(conn, path, reason)
-        searcher._deprecated = db.load_deprecated(conn)
+        try:
+            if undeprecate:
+                if not db.remove_deprecated(conn, path, source=source):
+                    return json.dumps({"status": "not_found", "path": path, "message": "Doc was not deprecated."})
+            else:
+                db.save_deprecated(conn, path, reason, source=source)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+        searcher._deprecated = db.load_deprecations(conn)
+        if undeprecate:
+            return json.dumps({"status": "restored", "path": path})
         return json.dumps({"status": "deprecated", "path": path, "reason": reason})
 
     @mcp.tool

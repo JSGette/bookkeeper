@@ -135,11 +135,11 @@ def test_concurrent_process_connections_cannot_overwrite(profile, tmp_path):
     ]
 
     def race(proposal):
-        with closing(sqlite3.connect(tmp_path / "test.db")) as conn:
-            try:
-                return decide(MemoryService(conn, "docs"), proposal)["status"]
-            except Conflict as exc:
-                return str(exc)
+        cmd = request("decide", digest=proposal["digest"], decision="accept")
+        reply, _ = run_stdio(tmp_path / "test.db", cmd)
+        if "error" in reply:
+            return reply["error"]
+        return reply["result"]["receipt"]["status"]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(race, edits)) == ["RevisionConflict", "active"]
@@ -230,32 +230,49 @@ def test_invalid_frames(data):
         read_frame(io.BytesIO(data))
 
 
+def run_stdio(path, cmd):
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "agents_rag.api.v1",
+            "--db",
+            str(path),
+            "--scope",
+            "docs",
+        ],
+        input=encode(cmd.model_dump(mode="json")),
+        timeout=10,
+        capture_output=True,
+        check=True,
+    )
+    data = child.stdout
+    assert len(data) == 4 + struct.unpack(">I", data[:4])[0]
+    result = json.loads(data[4:])
+    assert result["request_id"] == cmd.request_id
+    return result, child.stderr
+
+
 def test_stdio_roundtrip_and_missing_profile(profile, tmp_path):
-    dbpath = tmp_path / "test.db"
-    msg = request("list").model_dump(mode="json")
-
-    def run(path):
-        data = subprocess.check_output(
-            [
-                sys.executable,
-                "-m",
-                "agents_rag.api.v1",
-                "--db",
-                str(path),
-                "--scope",
-                "docs",
-            ],
-            input=encode(msg),
-            timeout=10,
-        )
-        assert len(data) == 4 + struct.unpack(">I", data[:4])[0]
-        result = json.loads(data[4:])
-        assert result["request_id"] == msg["request_id"]
-        return result
-
-    assert run(dbpath)["result"]["evidence"][0]["id"] == profile[1]
+    result, _ = run_stdio(tmp_path / "test.db", request("list"))
+    assert result["result"]["evidence"][0]["id"] == profile[1]
     missing = tmp_path / "missing.db"
-    assert run(missing)["error"] == "MissingProfile" and not missing.exists()
+    reply, _ = run_stdio(missing, request("list"))
+    assert reply["error"] == "MissingProfile" and not missing.exists()
+
+
+def test_stdio_busy_is_retryable(profile, tmp_path):
+    api, _ = profile
+    cmd = request("dream")
+    path = tmp_path / "test.db"
+    with api.conn:
+        api.conn.execute("BEGIN IMMEDIATE")
+        reply, stderr = run_stdio(path, cmd)
+        assert reply["error"] == "Busy"
+        assert b"OperationalError" in stderr
+    reply, _ = run_stdio(path, cmd)
+    assert reply["result"]["proposals"] == []
 
 
 def test_repeated_evidence_reads_only_current_binding(profile, monkeypatch):
@@ -265,6 +282,7 @@ def test_repeated_evidence_reads_only_current_binding(profile, monkeypatch):
     monkeypatch.setattr(
         db, "get_evidence", lambda *_: pytest.fail("loaded full source")
     )
+    decide(api, stage(api, evidence, "without full source"))
     queries = []
     api.conn.set_trace_callback(queries.append)
     assert all(n["sources_current"] for n in db.list_memories(api.conn, "docs"))
@@ -332,3 +350,179 @@ def test_api_is_scoped_to_existing_compatible_profiles(tmp_db):
         tmp_db.execute("UPDATE schema_migrations SET checksum='wrong'")
     with pytest.raises(Conflict, match="IncompatibleProfile"):
         MemoryService(tmp_db, "docs")
+
+
+def test_dream_scans_past_active_and_archived_pages(profile):
+    api, evidence = profile
+    oldest = decide(api, stage(api, evidence, "same"))
+    stale = decide(api, stage(api, _evidence(api.conn, path="old.md")))
+    _evidence(api.conn, path="old.md", text="updated")
+    for status in ("active", "retracted"):
+        for i in range(100):
+            db.save_memory(
+                api.conn,
+                scope="docs",
+                kind="procedure",
+                content=str(i),
+                evidence_ids=[evidence],
+                status=status,
+            )
+    keeper = decide(api, stage(api, evidence, "same"))
+    conflict, duplicate = api.execute(request("dream"))["proposals"]
+    assert conflict["before"]["id"] == stale["id"]
+    assert duplicate["before"]["id"] == oldest["id"]
+    assert duplicate["keeper"]["id"] == keeper["id"]
+    for proposal in (conflict, duplicate):
+        decide(api, proposal)
+    assert not api.execute(request("dream"))["proposals"]
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_reviewed_conflict_recovery(profile, replace):
+    api, evidence = profile
+    decide(api, stage(api, evidence))
+    db.save_deprecated(api.conn, "decision.md", "withdrawn")
+    [candidate] = api.execute(request("dream"))["proposals"]
+    conflict = decide(api, candidate)
+    edit = {"memory_id": conflict["id"], "expected_revision": conflict["revision_id"]}
+    with pytest.raises(Conflict, match="EvidenceChanged"):
+        stage(api, evidence, **edit)
+    db.remove_deprecated(api.conn, "decision.md")
+    if replace:
+        evidence = _evidence(api.conn, text="correction")
+    proposal = stage(api, evidence, **edit)
+    assert proposal["before"]["status"] == "conflicted"
+    assert decide(api, proposal)["status"] == "active"
+    with pytest.raises(Conflict, match="RevisionConflict"):
+        stage(api, evidence, **edit)
+
+
+@pytest.mark.parametrize("status", ["retracted", "superseded"])
+def test_other_inactive_notes_cannot_be_restored(profile, status):
+    api, evidence = profile
+    note = db.save_memory(
+        api.conn,
+        scope="docs",
+        kind="procedure",
+        content="old",
+        evidence_ids=[evidence],
+        status=status,
+    )
+    with pytest.raises(Conflict, match="MemoryNotActive"):
+        stage(
+            api, evidence, memory_id=note["id"], expected_revision=note["revision_id"]
+        )
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "\u00ad",
+        "\u061c",
+        "\u200b",
+        "\u200d",
+        "\u200f",
+        "\u2060",
+        "\u2064",
+        "\ufeff",
+        "\U000e0061",
+        "\U000e007f",
+        "\U000e0100",
+        "\U000e01ef",
+    ],
+)
+def test_reject_invisible_drafts(profile, hidden):
+    with pytest.raises(Conflict, match="InvalidDraft"):
+        stage(*profile, content="Build" + hidden)
+
+
+def test_read_complete_scoped_evidence_after_source_change(profile):
+    api, _ = profile
+    text = "😺" * 410 + "\x00" + "я" * 20000 + "only on staging"
+    evidence = _evidence(api.conn, text=text)
+    [span] = stage(api, evidence)["evidence"]
+    assert span["truncated"]
+    _evidence(api.conn, text="replacement")
+    offset = 0
+    parts = []
+    while offset is not None:
+        result = api.execute(request("evidence", id=evidence, offset=offset))
+        assert result["revision"] == span["revision"]
+        assert len(encode(result)) <= MAX_FRAME + 4
+        parts.append(result["text"])
+        offset = result["next_offset"]
+    assert len(parts) == 2 and "".join(parts) == text
+    with pytest.raises(Conflict, match="EvidenceUnavailable"):
+        MemoryService(api.conn, "other").execute(request("evidence", id=evidence))
+    with pytest.raises(ValueError):
+        request("evidence", id=evidence, offset=-1)
+
+
+def test_pending_skips_stale_edits_without_losing_rejection(profile):
+    api, evidence = profile
+    good = stage(api, evidence, "valid")
+    saved = decide(api, stage(api, evidence))
+    edits = [
+        stage(
+            api,
+            evidence,
+            str(i),
+            memory_id=saved["id"],
+            expected_revision=saved["revision_id"],
+        )
+        for i in range(9)
+    ]
+    decide(api, edits.pop())
+    with pytest.raises(Conflict, match="RevisionConflict"):
+        decide(api, edits[0])
+    pending = api.execute(request("pending"))
+    assert pending["proposals"] == [good]
+    assert pending["total"] == 9 and pending["stale"] == 8
+    assert decide(api, edits[0], "reject")["decision"] == "reject"
+
+
+def test_deprecation_is_scoped(profile):
+    api, evidence = profile
+    other = MemoryService(api.conn, "other")
+    foreign = _evidence(api.conn, scope="other")
+    decide(api, stage(api, evidence))
+    decide(other, stage(other, foreign))
+    with pytest.raises(ValueError, match="Ambiguous"):
+        db.save_deprecated(api.conn, "decision.md", "unknown")
+    db.save_deprecated(api.conn, "decision.md", "wrong", source="other")
+    assert db.get_evidence(api.conn, foreign)["deprecated"]
+    assert not db.get_evidence(api.conn, evidence).get("deprecated")
+    assert not api.execute(request("dream"))["proposals"]
+    assert api.execute(request("list"))["evidence"][0]["current"]
+    assert other.execute(request("dream"))["proposals"][0]["status"] == "conflicted"
+    assert not other.execute(request("list"))["evidence"]
+    assert not db.remove_deprecated(api.conn, "decision.md", source="docs")
+    assert db.remove_deprecated(api.conn, "decision.md", source="other")
+
+
+def test_legacy_flags_survive_upgrade_and_can_be_split(profile, tmp_path):
+    api, evidence = profile
+    decide(api, stage(api, evidence))
+    other = _evidence(api.conn, scope="other")
+    with api.conn:
+        api.conn.execute("DROP TABLE scoped_deprecated")
+        api.conn.execute("INSERT INTO deprecated VALUES ('decision.md', 'legacy')")
+    assert api.execute(request("dream"))["proposals"]
+    assert db.get_evidence(api.conn, evidence)["deprecated"]
+    with closing(db.init_db(str(tmp_path / "test.db"))) as conn:
+        assert db.remove_deprecated(conn, "decision.md", source="docs")
+        assert db.get_evidence(conn, other)["deprecation_notice"] == "legacy"
+    assert not api.execute(request("dream"))["proposals"]
+
+
+def test_api_takes_process_lock_before_sqlite(profile):
+    api, _ = profile
+    locks = []
+
+    def trace(sql):
+        if sql.startswith("BEGIN"):
+            locks.append(db._write_lock._is_owned())
+
+    api.conn.set_trace_callback(trace)
+    api.execute(request("dream"))
+    assert locks == [True]

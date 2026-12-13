@@ -75,7 +75,7 @@ class Handler(SimpleHTTPRequestHandler):
     def _serve_stats(self) -> None:
         conn = self.get_conn()
         meta, _ = db.load_all_chunks(conn)
-        deprecated = db.load_deprecated(conn)
+        deprecated = db.load_deprecations(conn)
         if not meta:
             self._json_response({"total": 0, "sources": {}, "tags": {}, "deprecated": 0})
             return

@@ -128,6 +128,13 @@ CREATE TABLE IF NOT EXISTS deprecated (
     reason TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS scoped_deprecated (
+    source TEXT NOT NULL,
+    path TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (source, path)
+);
+
 CREATE TABLE IF NOT EXISTS transcript_state (
     transcript_hash TEXT PRIMARY KEY,
     state_json TEXT NOT NULL
@@ -215,6 +222,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for stmt in _EVIDENCE_SCHEMA.split(";"):
         if stmt.strip():
             conn.execute(stmt)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_segments_revision ON evidence_segments(revision_id)")
     additions = {
         "documents": [("revision_id", "TEXT"), ("completeness", "TEXT NOT NULL DEFAULT 'legacy_unknown'")],
         "chunks": [("evidence_id", "TEXT"), ("embedding_space_id", "TEXT NOT NULL DEFAULT 'legacy_unknown'")],
@@ -238,7 +246,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         evidence_id = _record_segment(conn, row[-1], row[1], metadata)
         conn.execute("UPDATE chunks SET evidence_id=? WHERE id=?", (evidence_id,row[0]))
     # Triggers also invalidate caches when legacy-compatible SQL writers change rows.
-    for table in ("documents", "chunks", "deprecated", "memory_revisions"):
+    for table in ("documents", "chunks", "deprecated", "scoped_deprecated", "memory_revisions"):
         for event in ("INSERT", "UPDATE", "DELETE"):
             conn.execute(f"CREATE TRIGGER IF NOT EXISTS bk_{table}_{event.lower()} AFTER {event} ON {table} BEGIN UPDATE corpus_state SET generation=generation+1 WHERE id=1; END")
     checksum = hashlib.sha256(_EVIDENCE_SCHEMA.encode()).hexdigest()
@@ -542,27 +550,71 @@ def load_all_source_state(conn: sqlite3.Connection) -> dict[str, dict]:
 # Deprecated
 # ---------------------------------------------------------------------------
 
+def _has_scoped_deprecations(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='scoped_deprecated'").fetchone() is not None
+
+
+def deprecation_filter(conn, alias: str) -> str:
+    """SQL for current evidence. Standalone v1 can open pre-upgrade profiles."""
+    clause = f"NOT EXISTS (SELECT 1 FROM deprecated WHERE path={alias}.path)"
+    if _has_scoped_deprecations(conn):
+        clause += (f" AND NOT EXISTS (SELECT 1 FROM scoped_deprecated"
+                   f" WHERE source={alias}.source AND path={alias}.path)")
+    return clause
+
+
+def load_deprecations(conn) -> dict[tuple[str | None, str], str]:
+    with _write_lock:
+        sql = "SELECT NULL,path,reason FROM deprecated"
+        if _has_scoped_deprecations(conn):
+            sql += " UNION ALL SELECT source,path,reason FROM scoped_deprecated"
+        return {(src, path): reason for src, path, reason in conn.execute(sql)}
+
+
 def load_deprecated(conn: sqlite3.Connection) -> dict[str, str]:
-    with _write_lock:
-        rows = conn.execute("SELECT path, reason FROM deprecated").fetchall()
-    return dict(rows)
+    """Legacy path-only summary. Use load_deprecations for source-aware reads."""
+    return {path: reason for (_, path), reason in load_deprecations(conn).items()}
+
+
+def _deprecation_source(conn, path, source):
+    if source is not None:
+        return source
+    sources = conn.execute("SELECT source FROM documents WHERE path=? LIMIT 2", (path,)).fetchall()
+    if len(sources) > 1:
+        raise ValueError("Ambiguous document path, specify source")
+    return sources[0][0] if sources else None
+
+
+def _split_legacy_deprecation(conn, path):
+    # Preserve the old flag on other existing documents when editing one source.
+    if not conn.execute("SELECT 1 FROM deprecated WHERE path=?", (path,)).fetchone():
+        return
+    conn.execute("""INSERT OR IGNORE INTO scoped_deprecated(source,path,reason)
+                    SELECT d.source,d.path,p.reason FROM documents d
+                    JOIN deprecated p ON p.path=d.path WHERE p.path=?""", (path,))
+    conn.execute("DELETE FROM deprecated WHERE path=?", (path,))
 
 
 @_atomic
-def save_deprecated(conn: sqlite3.Connection, path: str, reason: str) -> None:
-    with _write_lock:
-        conn.execute(
-            """INSERT INTO deprecated (path, reason) VALUES (?, ?)
-               ON CONFLICT(path) DO UPDATE SET reason=excluded.reason""",
-            (path, reason),
-        )
+def save_deprecated(conn: sqlite3.Connection, path: str, reason: str, *, source: str | None = None) -> None:
+    source = _deprecation_source(conn, path, source)
+    if source is None:
+        # Legacy callers can mark a path before it is indexed.
+        conn.execute("""INSERT INTO deprecated(path,reason) VALUES (?,?)
+                        ON CONFLICT(path) DO UPDATE SET reason=excluded.reason""", (path, reason))
+        return
+    _split_legacy_deprecation(conn, path)
+    conn.execute("""INSERT INTO scoped_deprecated(source,path,reason) VALUES (?,?,?)
+                    ON CONFLICT(source,path) DO UPDATE SET reason=excluded.reason""", (source, path, reason))
 
 
 @_atomic
-def remove_deprecated(conn: sqlite3.Connection, path: str) -> bool:
-    with _write_lock:
-        cur = conn.execute("DELETE FROM deprecated WHERE path=?", (path,))
-        return cur.rowcount > 0
+def remove_deprecated(conn: sqlite3.Connection, path: str, *, source: str | None = None) -> bool:
+    source = _deprecation_source(conn, path, source)
+    if source is None:
+        return conn.execute("DELETE FROM deprecated WHERE path=?", (path,)).rowcount > 0
+    _split_legacy_deprecation(conn, path)
+    return conn.execute("DELETE FROM scoped_deprecated WHERE source=? AND path=?", (source, path)).rowcount > 0
 
 
 # ---------------------------------------------------------------------------
@@ -786,6 +838,9 @@ def get_evidence(conn, evidence_id: str) -> dict | None:
         if not row:
             return None
         deprecated = conn.execute("SELECT reason FROM deprecated WHERE path=?", (row[5],)).fetchone()
+        if not deprecated and _has_scoped_deprecations(conn):
+            deprecated = conn.execute("SELECT reason FROM scoped_deprecated WHERE source=? AND path=?",
+                                      (row[4], row[5])).fetchone()
         current = conn.execute("SELECT revision_id FROM documents WHERE source=? AND path=?", (row[4],row[5])).fetchone()
     result = dict(zip(("id","text","metadata_json","revision_id","source","path","content",
                        "content_hash","completeness","observed_at"), row))
@@ -866,8 +921,9 @@ def save_memory(conn, *, kind: str, scope: str, content: str, evidence_ids: list
     if start and end and start >= end:
         raise ValueError("Validity interval must be increasing")
     for evidence_id in evidence_ids:
-        evidence = get_evidence(conn, evidence_id)
-        if not evidence or evidence["source"] != scope:
+        if not conn.execute("""SELECT 1 FROM evidence_segments e
+                               JOIN document_revisions r ON r.id=e.revision_id
+                               WHERE e.id=? AND r.source=?""", (evidence_id, scope)).fetchone():
             raise ValueError("Evidence must exist within the memory scope")
     memory_id = memory_id or uuid4().hex
     existing = conn.execute("SELECT kind,scope FROM memory_entries WHERE id=?", (memory_id,)).fetchone()
@@ -890,24 +946,45 @@ def save_memory(conn, *, kind: str, scope: str, content: str, evidence_ids: list
 
 def list_memories(conn, scope: str, *, include_history: bool = False, limit: int = 50) -> list[dict]:
     with _write_lock:
-        rows = conn.execute("""SELECT m.id,m.kind,m.scope,r.id,r.content,r.evidence_ids,
+        rows = _memory_rows(conn, scope, include_history=include_history, limit=max(1, min(limit, 200)))
+        return _memory_page(conn, scope, rows.fetchall())
+
+
+def iter_active_memories(conn, scope: str):
+    """Stream current active revisions in one snapshot, newest first."""
+    with _write_lock:
+        rows = _memory_rows(conn, scope, active_only=True)
+        while page := rows.fetchmany(100):
+            yield from _memory_page(conn, scope, page)
+
+
+def _memory_rows(conn, scope, *, include_history=False, active_only=False, limit=None):
+    sql = """SELECT m.id,m.kind,m.scope,r.id,r.content,r.evidence_ids,
              r.valid_from,r.valid_to,r.status,r.previous_id,r.observed_at FROM memory_entries m
-             JOIN memory_revisions r ON r.memory_id=m.id WHERE m.scope=?""" +
-             ("" if include_history else " AND r.rowid=(SELECT MAX(x.rowid) FROM memory_revisions x WHERE x.memory_id=m.id)") +
-             " ORDER BY r.rowid DESC LIMIT ?", (scope, max(1,min(limit,200)))).fetchall()
+             JOIN memory_revisions r ON r.memory_id=m.id WHERE m.scope=?"""
+    if not include_history:
+        sql += " AND r.rowid=(SELECT MAX(x.rowid) FROM memory_revisions x WHERE x.memory_id=m.id)"
+    if active_only:
+        sql += " AND r.status='active'"
+    sql += " ORDER BY r.rowid DESC"
+    if limit is not None:
+        return conn.execute(sql + " LIMIT ?", (scope, limit))
+    return conn.execute(sql, (scope,))
+
+
+def _memory_page(conn, scope, rows):
+    available = deprecation_filter(conn, "r")
     # A page may reference the same large source hundreds of times. Check only
     # the current document binding, once per evidence ID and within this call.
     current = {}
 
     def is_current(key):
         if key not in current:
-            with _write_lock:
-                current[key] = conn.execute("""SELECT 1 FROM evidence_segments e
-                    JOIN document_revisions r ON r.id=e.revision_id
-                    JOIN documents d ON d.source=r.source AND d.path=r.path AND d.revision_id=r.id
-                    WHERE e.id=? AND r.source=?
-                    AND NOT EXISTS (SELECT 1 FROM deprecated WHERE path=r.path)""",
-                    (key,scope)).fetchone() is not None
+            current[key] = conn.execute(f"""SELECT 1 FROM evidence_segments e
+                JOIN document_revisions r ON r.id=e.revision_id
+                JOIN documents d ON d.source=r.source AND d.path=r.path AND d.revision_id=r.id
+                WHERE e.id=? AND r.source=? AND {available}""",
+                (key,scope)).fetchone() is not None
         return current[key]
 
     results = []

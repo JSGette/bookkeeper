@@ -25,7 +25,7 @@ def measure(size_mib, duplicate, samples):
                 conn,
                 kind="procedure",
                 scope="fixture",
-                content="Same" if duplicate else f"Note {i}",
+                content="Same" if duplicate and (i < 8 or i == 99) else f"Note {i}",
                 evidence_ids=[evidence],
             )
         api = MemoryService(conn, "fixture")
@@ -34,6 +34,11 @@ def measure(size_mib, duplicate, samples):
         )
         timings = []
         for i in range(samples + 1):
+            if duplicate and i:
+                # The eight oldest records match the newest. Measure the full
+                # scan and actual inserts on every run, excluding fixture reset.
+                with conn:
+                    conn.execute("DELETE FROM bk_memory_previews_v1")
             start = time.perf_counter_ns()
             response = api.execute(cmd)
             elapsed = (time.perf_counter_ns() - start) / 1_000_000

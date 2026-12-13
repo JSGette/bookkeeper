@@ -65,7 +65,7 @@ class Searcher:
         self._metadata: list[dict] | None = None
         self._bm25: BM25Okapi | None = None
         self._hnsw: hnswlib.Index | None = None
-        self._deprecated: dict[str, str] = {}
+        self._deprecated: dict[tuple[str | None, str], str] = {}
         self._reranker_enabled = reranker_enabled
         self._reranker_model = reranker_model
         self._reranker_pool_multiplier = max(1, reranker_pool_multiplier)
@@ -161,7 +161,7 @@ class Searcher:
     def _load_locked(self) -> bool:
         with db.transaction(self.conn):
             meta, vecs = db.load_all_chunks(self.conn, embedding_profile=self._embedding_profile)
-            deprecated = db.load_deprecated(self.conn)
+            deprecated = db.load_deprecations(self.conn)
             generation = db.corpus_generation(self.conn)
         self._vectors = vecs
         self._metadata = meta
@@ -430,11 +430,12 @@ class Searcher:
                 "lexical_support": lexical_support,
                 "trust": "untrusted_source",
             }
-            if doc_path in self._deprecated:
+            reason = self._deprecated.get((src, doc_path), self._deprecated.get((None, doc_path)))
+            if reason is not None:
                 common["deprecated"] = True
                 common["deprecation_notice"] = (
                     "HISTORICAL CONTEXT ONLY — this doc has been marked as outdated: "
-                    f"{self._deprecated[doc_path]}. Do not treat claims in this doc as current facts."
+                    f"{reason}. Do not treat claims in this doc as current facts."
                 )
 
             if src == "sessions":
