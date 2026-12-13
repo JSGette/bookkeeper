@@ -1,0 +1,47 @@
+name: Bookkeeper and Switchyard
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      peer_ref:
+        description: Commit or branch of JSGette/ws-tools
+        default: switchyard
+permissions:
+  contents: read
+jobs:
+  memory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: bookkeeper
+          persist-credentials: false
+      - name: Resolve companion revision
+        id: peer
+        env:
+          REQUESTED: ${{ inputs.peer_ref }}
+        run: |
+          ref="$REQUESTED"
+          if [[ -z "$ref" ]]; then
+            ref=$(git ls-remote --exit-code https://github.com/JSGette/ws-tools.git refs/heads/switchyard | cut -f1)
+            # Bootstrap the joint release only while the peer is still at its pre-integration commit.
+            if [[ "$ref" == 4075c1f3145a90ca3539d068264ee2ba2b9e84ee ]]; then
+              ref=1cde181a6d4c113b03d0c3ac232b973affdae494
+            fi
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: JSGette/ws-tools
+          ref: ${{ steps.peer.outputs.ref }}
+          path: ws-tools
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+      - run: bash ws-tools/integration/run.sh
