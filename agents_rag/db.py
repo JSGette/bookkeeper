@@ -895,13 +895,28 @@ def list_memories(conn, scope: str, *, include_history: bool = False, limit: int
              JOIN memory_revisions r ON r.memory_id=m.id WHERE m.scope=?""" +
              ("" if include_history else " AND r.rowid=(SELECT MAX(x.rowid) FROM memory_revisions x WHERE x.memory_id=m.id)") +
              " ORDER BY r.rowid DESC LIMIT ?", (scope, max(1,min(limit,200)))).fetchall()
+    # A page may reference the same large source hundreds of times. Check only
+    # the current document binding, once per evidence ID and within this call.
+    current = {}
+
+    def is_current(key):
+        if key not in current:
+            with _write_lock:
+                current[key] = conn.execute("""SELECT 1 FROM evidence_segments e
+                    JOIN document_revisions r ON r.id=e.revision_id
+                    JOIN documents d ON d.source=r.source AND d.path=r.path AND d.revision_id=r.id
+                    WHERE e.id=? AND r.source=?
+                    AND NOT EXISTS (SELECT 1 FROM deprecated WHERE path=r.path)""",
+                    (key,scope)).fetchone() is not None
+        return current[key]
+
     results = []
     for row in rows:
         entry = dict(zip(("id","kind","scope","revision_id","content","evidence_ids","valid_from",
                           "valid_to","status","previous_revision","observed_at"), row))
         entry["evidence_ids"] = json.loads(entry["evidence_ids"])
         entry["verification"] = "unverified"
-        evidence = [get_evidence(conn,key) for key in entry["evidence_ids"]]
-        entry["sources_current"] = all(item and item["is_current"] and not item.get("deprecated") for item in evidence)
+        ids = entry["evidence_ids"]
+        entry["sources_current"] = bool(ids) and all(is_current(key) for key in ids)
         results.append(entry)
     return results

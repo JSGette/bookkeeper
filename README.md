@@ -54,6 +54,53 @@ Transcript updates → durable ingestion jobs → atomic evidence + checkpoint c
 | `query_audit_log(limit)` | Return recent queries and their results for auditing |
 | `status()` | Report database/schema, source counts, pending ingestion, reindex state, and local model service health |
 
+## Local memory API v1
+
+[Switchyard](https://github.com/JSGette/ws-tools/tree/switchyard) can use
+`agents_rag.api.v1` without FastMCP startup, model loading or a network listener.
+This API covers memory review. Transcript ingestion, semantic retrieval and
+scheduled consolidation remain outside this interface.
+
+A trusted local service starts the installed Bookkeeper Python interpreter
+with `-I -m agents_rag.api.v1 --db ABSOLUTE_PATH --scope SOURCE`. Each child
+handles one request and exits. Private stdin and stdout carry one big-endian
+four-byte length followed by UTF-8 JSON, up to 1 MiB. Close stdin after the
+request. The caller chooses a trusted interpreter, initialized profile and
+source. Requests cannot change those settings. Same-user processes and the
+profile directory must be trusted. No new tools are registered on MCP.
+
+```json
+{"version":1,"request_id":"0123456789abcdef0123456789abcdef","command":{"op":"memory_list"}}
+```
+
+Replies carry the same version and ID plus a scoped `result` or an `error` code.
+Python clients can construct `Request` with `Query`, `Preview` or `Decision`
+and call `MemoryService(connection, scope).execute(request)` on a dedicated
+idle connection. Use a current profile with a matching migration checksum.
+The first review operation adds `bk_memory_previews_v1` transactionally.
+The original metadata schema and legacy tools remain compatible.
+
+| Operation | Behavior |
+| --- | --- |
+| `memory_info` | Returns `memory_v1` and `dream_preview_v1` capabilities. |
+| `memory_list` | Lists up to 20 latest memory records and 20 current evidence excerpts from the selected source. Records over 32 KiB are skipped and counted. |
+| `memory_preview` | Stages a kind, content of up to 2,000 characters and one to eight distinct current evidence IDs. For edits include both `memory_id` and `expected_revision`. Retry with the same request ID and content. |
+| `memory_dream` | Scans at most 100 current records, returning up to eight deterministic proposals. Stale evidence suggests `conflicted`. Exact duplicates suggest `superseded`, retaining the newest identical revision. Equal text with different evidence or validity stays separate. |
+| `memory_pending` | Returns the eight newest undecided proposals. Decide them to expose older pending items. |
+| `memory_decide` | Supply `digest` and `decision` of `accept` or `reject`. Accept rechecks the original version, evidence, and any retained duplicate. A transaction commits one unverified revision and the receipt together. |
+
+Treat memory and excerpts as untrusted data. Review the content and supporting
+sources before accepting. A preview never changes active memory. A repeated
+decision returns its durable receipt, even after a later edit. The opposite
+decision on that digest returns `IdempotencyConflict`. Rejection suppresses
+identical dream proposals. Pending bodies contain plaintext evidence excerpts.
+A decision clears the stored body. This does not purge WAL files or backups.
+
+Run `python -m pytest -q tests/test_memory_api.py tests/test_memory.py` and
+`python benchmark_memory.py --samples 30` from the checkout. The benchmark
+times the in-process planner on 100 synthetic notes, including shared 4 MiB
+sources and exact duplicates. It excludes child startup and network latency.
+
 ## Setup
 
 ```bash
