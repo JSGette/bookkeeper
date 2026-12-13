@@ -728,3 +728,19 @@ def test_retraction_staged_by_previous_client_still_works(profile):
         )
     assert api.execute(request("pending"))["proposals"] == [proposal]
     assert decide(api, proposal)["status"] == "retracted"
+
+
+def test_worker_stops_at_invalid_header(tmp_path):
+    from types import SimpleNamespace
+
+    from agents_rag.api.v1 import serve
+
+    cmd = encode(request("search", query="test", semantic=True).model_dump())
+    with pytest.raises(Conflict, match="InvalidFrame"):
+        read_frame(io.BytesIO(cmd + cmd))
+    args = SimpleNamespace(semantic_worker=True, db=tmp_path / "test.db", scope="docs")
+    output = io.BytesIO()
+    serve(args, io.BytesIO(struct.pack(">I", MAX_FRAME + 1) + cmd), output)
+    assert output.getvalue() == encode(
+        {"version": 1, "request_id": None, "error": "InvalidFrame"}
+    )

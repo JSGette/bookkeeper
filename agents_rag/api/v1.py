@@ -118,15 +118,17 @@ def encode(value):
     return struct.pack(">I", len(payload)) + payload
 
 
-def read_frame(stream):
+def read_frame(stream, *, persistent=False):
     header = stream.read(4)
+    if persistent and not header:
+        return None
     if len(header) != 4:
         raise Conflict("InvalidFrame")
     size = struct.unpack(">I", header)[0]
     if not 0 < size <= MAX_FRAME:
         raise Conflict("InvalidFrame")
     payload = stream.read(size)
-    if len(payload) != size or stream.read(1):
+    if len(payload) != size or (not persistent and stream.read(1)):
         raise Conflict("InvalidFrame")
     return Request.model_validate_json(payload)
 
@@ -172,7 +174,8 @@ def eligible(note, now):
 class MemoryService:
     """Use a dedicated Bookkeeper connection and a service-configured source."""
 
-    def __init__(self, conn: sqlite3.Connection, scope: str):
+    def __init__(self, conn: sqlite3.Connection, scope: str, *, encoders=None):
+        self.encoders = encoders
         if not SCOPE.fullmatch(scope):
             raise Conflict("InvalidScope")
         self.conn = conn
@@ -335,7 +338,9 @@ class MemoryService:
 
         notes = candidates()
         try:
-            profile, scores = semantic.rank(self.conn, self.scope, query, notes)
+            profile, scores = semantic.rank(
+                self.conn, self.scope, query, notes, cache=self.encoders
+            )
         except semantic.Unavailable:
             raise Conflict("EmbeddingUnavailable") from None
 
@@ -346,9 +351,15 @@ class MemoryService:
             for n in candidates()
             if n["revision_id"] in scores
         ]
-        ranked.sort(key=lambda n: -n["score"])  # newest first on ties
+        semantic.diversify(ranked, query)
         identity = digest(
-            [self.scope, profile, query, [n["revision_id"] for n in ranked]]
+            [
+                "diverse-v1",
+                self.scope,
+                profile,
+                query,
+                [n["revision_id"] for n in ranked],
+            ]
         )
         start = 0
         if cmd.cursor:
@@ -817,6 +828,8 @@ class MemoryService:
                         "memory_search",
                         "revision_lookup_v1",
                         "semantic_search_v1",
+                        "semantic_worker_v1",
+                        "semantic_rank_v1",
                         "memory_retract",
                         "evidence_review_v1",
                         "memory_v1",
@@ -859,46 +872,57 @@ class MemoryService:
             return {"scope": self.scope, **result}
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--db", required=True, type=Path)
-    parser.add_argument("--scope", required=True)
-    args = parser.parse_args()
-    response = {"version": 1, "request_id": None}
+def respond(args, request, encoders):
+    response = {"version": 1, "request_id": request.request_id}
     try:
-        request = read_frame(sys.stdin.buffer)
-        response["request_id"] = request.request_id
+        if encoders is not None and not (
+            isinstance(request.command, Search) and request.command.semantic
+        ):
+            raise Conflict("InvalidSearch")
         if not args.db.is_absolute() or not args.db.is_file():
             raise Conflict("MissingProfile")
         with closing(
             sqlite3.connect(args.db.as_uri() + "?mode=rw", uri=True, timeout=4)
         ) as conn:
             conn.execute("PRAGMA foreign_keys=ON")
-            response["result"] = MemoryService(conn, args.scope).execute(request)
-            frame = encode(response)
+            service = MemoryService(conn, args.scope, encoders=encoders)
+            return encode({**response, "result": service.execute(request)})
     except Conflict as exc:
-        frame = encode(
-            {"version": 1, "request_id": response["request_id"], "error": str(exc)}
-        )
+        error = str(exc)
     except sqlite3.OperationalError as exc:
         traceback.print_exc(file=sys.stderr)
         busy = getattr(exc, "sqlite_errorname", "").startswith("SQLITE_BUSY")
-        frame = encode(
-            {
-                "version": 1,
-                "request_id": response["request_id"],
-                "error": "Busy" if busy else "InvalidRequestOrProfile",
-            }
-        )
+        error = "Busy" if busy else "InvalidRequestOrProfile"
     except (ValueError, TypeError, KeyError, RecursionError, sqlite3.Error, OSError):
-        frame = encode(
-            {
-                "version": 1,
-                "request_id": response["request_id"],
-                "error": "InvalidRequestOrProfile",
-            }
-        )
-    sys.stdout.buffer.write(frame)
+        error = "InvalidRequestOrProfile"
+    return encode({**response, "error": error})
+
+
+def serve(args, source, sink):
+    encoders = semantic.EncoderCache() if args.semantic_worker else None
+    while True:
+        try:
+            request = read_frame(source, persistent=args.semantic_worker)
+        except (ValueError, RecursionError, OSError) as exc:
+            # Frame boundaries may be lost. Do not interpret the tail as another command.
+            error = str(exc) if isinstance(exc, Conflict) else "InvalidRequestOrProfile"
+            sink.write(encode({"version": 1, "request_id": None, "error": error}))
+            sink.flush()
+            return
+        if request is None:
+            return
+        sink.write(respond(args, request, encoders))
+        sink.flush()
+        if not args.semantic_worker:
+            return
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--db", required=True, type=Path)
+    parser.add_argument("--scope", required=True)
+    parser.add_argument("--semantic-worker", action="store_true")
+    serve(parser.parse_args(), sys.stdin.buffer, sys.stdout.buffer)
 
 
 if __name__ == "__main__":
