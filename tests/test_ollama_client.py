@@ -82,3 +82,27 @@ def test_model_lock_is_scoped_per_model():
 
     assert lock_a1 is lock_a2
     assert lock_a1 is not lock_b
+
+
+def test_fast_profile_preserves_code_route(monkeypatch):
+    from agents_rag import ollama_client as client
+
+    monkeypatch.setattr(client, "_profiles", dict(client._profiles))
+    configure({"ollama": {"models": {"fast": {"name": client.FAST_MODEL},
+                                     "code": {"name": "custom:code"}}}})
+    sent = []
+
+    def post(url, json, timeout):
+        sent.append(json)
+        return client.httpx.Response(
+            200, json={"message": {"content": "{}"}},
+            request=client.httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(client.httpx, "post", post)
+    for task in ("tagger", "runtime"):
+        assert chat_json(pick_profile(task, char_count=120), [], {}) == {}
+    assert chat_json(pick_profile("index_summary", path="main.py"), [], {}) == {}
+    assert all(call["model"] == client.FAST_MODEL and call["think"] is False
+               for call in sent[:2])
+    assert sent[2]["model"] == "custom:code" and "think" not in sent[2]

@@ -47,7 +47,7 @@ Transcript updates → durable ingestion jobs → atomic evidence + checkpoint c
 | `save_session(title, summary, ...)` | Persist a structured session summary for future retrieval |
 | `distill_transcripts()` | Scan transcript directories and enqueue changed complete evidence for durable indexing |
 | `retry_ingestion()` | Queue failed or pending durable transcript jobs again; checkpoints advance with successful persistence |
-| `distill_blob(text, intent, ...)` | Locally compress logs/code/text (Gemma or Qwen3-Coder) before cloud context |
+| `distill_blob(text, intent, ...)` | Locally compress logs/code/text (Fast or code profile) before cloud context |
 | `prepare_cloud_context(query, max_context_tokens, ...)` | Return one structured packet within a total serialized budget; optional markdown is also counted |
 | `save_memory(kind, scope, content, evidence_ids, ...)` | Append an evidence-backed fact, decision, preference, or procedure revision within one configured source scope |
 | `recall_memory(scope, include_history, limit)` | Read scoped memory and optional revision history; saved assertions remain unverified |
@@ -87,7 +87,7 @@ The original metadata schema and legacy tools remain compatible.
 
 | Operation | Behavior |
 | --- | --- |
-| `memory_info` | Returns the configured model tag and supported capabilities. |
+| `memory_info` | Returns the Dream and Deep Dream tags and supported capabilities. |
 | `memory_list` | Lists up to 20 latest memory records and 20 current evidence excerpts from the selected source. Records over 32 KiB are skipped and counted. |
 | `memory_search` | Search latest revisions by Unicode case-insensitive substring in `query` (up to 256 characters) or by full revision ID. A 64-digit hex query also matches checksums in note text. For an exact lookup supply `revision_id` alone or with `eligible_only` (capability `revision_lookup_v1`). An empty query without a revision matches all. Pass `next_cursor` as `cursor` with the same filters to read the next 20 matches. Set `eligible_only` to true for current, active, in-period build notes within client limits. Use `semantic: true` to rank eligible notes by meaning. |
 | `memory_retract` | Stage withdrawal of an active or conflicted note using `memory_id` and `expected_revision`. Retraction copies the stored revision, including legacy MCP text and evidence that exceed new draft limits. The complete preview must still fit the size budget. Accept the digest to append a retracted revision. Rejection leaves the note unchanged. |
@@ -95,7 +95,7 @@ The original metadata schema and legacy tools remain compatible.
 | `memory_preview` | Stages a kind, content of up to 2,000 characters and one to eight distinct current evidence IDs. For edits include both `memory_id` and `expected_revision`. A current source can restore a `conflicted` note to `active` even with unchanged text. Other inactive notes return `MemoryNotActive`. Retry with the same request ID and content. |
 | `memory_dream` | Scans the latest active revisions newest first in batches of 100 until it finds eight proposals or reaches the end. Stale evidence suggests `conflicted`. Exact duplicates suggest `superseded`, retaining the newest identical revision. Equal text with different evidence or validity stays separate. |
 | `session_append` | Append one session milestone as evidence. Supply `origin` (build or chat), `session_id` (32 lowercase hex digits), a positive integer `milestone` and `content` (1–1,200 characters). Retry the identical payload with the same request ID to obtain the original evidence ID. |
-| `memory_generate` | Run the maintenance rules and, if space remains, generate one new preview from the most recent unprocessed session excerpt. Returns the model tag and status even when generation is skipped. |
+| `memory_generate` | Run maintenance and generate up to one new preview. The default `dream` tier uses one excerpt. Explicit `"tier":"deep"` requests a joint review of two to four excerpts. |
 | `memory_pending` | Returns up to eight newest proposals that still pass acceptance checks. `total` counts all undecided proposals and `stale` counts those currently hidden. A hidden proposal can still be rejected by digest. |
 | `memory_decide` | Supply `digest` and `decision` of `accept` or `reject`. Accept rechecks the original version, evidence, and any retained duplicate. A transaction commits one unverified revision and the receipt together. |
 
@@ -244,17 +244,19 @@ when session evidence shares a scope with indexed files. Explicit removal
 of a source still revokes its live bindings. Updating cannot restore a binding
 already removed by an earlier release.
 
-Only `memory_generate` contacts Ollama on `127.0.0.1:11434`. Use a trusted
+Within the memory API only `memory_generate` contacts Ollama on `127.0.0.1:11434`. Use a trusted
 local installation with cloud features disabled. The model must already be
 installed. No pull, external provider, tool use or background scheduling.
-`SWITCHYARD_DREAM_MODEL` selects a local tag or `off`. See
+`SWITCHYARD_DREAM_MODEL` selects a local tag or disables both tiers with `off`.
+Check `memory_info` for `deep_dream_v1` before using `{"op":"memory_generate","tier":"deep"}`.
+Set `SWITCHYARD_DEEP_MODEL` to override or disable the independent deep pass. See
 [model selection and evaluation](docs/dreaming.md) for defaults and limits.
 
 The planner releases the SQLite writer before inference. After inference it
 rechecks the original maintenance proposals, omitting decided or stale items
 even if the model call failed. For a valid suggestion the second transaction
 checks that the evidence is still current, stages a single unverified preview
-and marks its source processed. A valid abstention also consumes the excerpt.
+and marks the selected excerpts processed for that tier. A valid abstention also consumes the excerpt.
 Invalid output, insufficient free memory and offline models leave it eligible
 for retry. Rejected proposals stay rejected. The quote must match the source
 exactly. Check that the quote actually supports the proposed claim before
@@ -424,7 +426,7 @@ RRF is a ranking score, not a relevance probability. Fallback confidence stays c
 
 ## LLM Tagging
 
-Optional. Requires Ollama with any model. By default, bookkeeper uses profile-based models (`OLLAMA_MODEL_FAST` / `OLLAMA_MODEL_CODE`, default `qwen3-coder:30b` for both). Legacy single-model fallback via `OLLAMA_MODEL` is still supported.
+Optional. Requires Ollama with any model. By default, bookkeeper uses profile-based models (`OLLAMA_MODEL_FAST` / `OLLAMA_MODEL_CODE`, defaults `qwen3.5:9b-q4_K_M` for Fast and `qwen3-coder:30b` for code). Legacy single-model fallback via `OLLAMA_MODEL` is still supported.
 
 - Tag cache is **content-aware** — file changes invalidate automatically
 - System prompt and few-shot examples are configurable via `tagger_prompt` / `tagger_examples`

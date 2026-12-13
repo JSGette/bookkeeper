@@ -48,15 +48,15 @@ model: BAAI/bge-small-en-v1.5
 cache_dir: ~/.cache/bookkeeper
 use_gemma: true
 
-# Local LLM profiles (Ollama). Qwen-only: both fast and code use qwen3-coder:30b.
+# Local LLM profiles (Ollama). Fast releases memory for Dream. Code keeps its dedicated profile.
 ollama:
   url: http://127.0.0.1:11434
   models:
     fast:
-      name: qwen3-coder:30b
+      # name: qwen3.5:9b-q4_K_M  # defaults to OLLAMA_MODEL_FAST or this tag
       max_input_chars: 80000
       timeout_s: 300
-      keep_alive: 30m
+      # keep_alive: 30s  # defaults to OLLAMA_KEEP_ALIVE or 30 seconds
       num_predict: 4096
       options:
         num_ctx: 32768
