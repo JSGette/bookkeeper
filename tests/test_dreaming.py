@@ -2,6 +2,8 @@
 
 import json
 import random
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -10,7 +12,7 @@ import pytest
 from agents_rag import db
 from agents_rag.api import dreaming
 from agents_rag.api.v1 import Conflict, MemoryService, Request
-from tests.test_memory_api import decide, request
+from tests.test_memory_api import decide, request, stage
 
 TEXT = "The internal identifiers use lowercase hex characters."
 TAG = "fixture:1b"
@@ -258,8 +260,6 @@ def test_synthetic_quality_scoring(local):
 
 
 def test_full_session_source_and_maintenance_when_offline(api, monkeypatch):
-    from tests.test_memory_api import stage
-
     cmd = session("x" * 1160 + "A source that supports the exact quote.")
     evidence = api.execute(cmd)["receipt"]["evidence_id"]
     assert api.evidence([evidence])[0]["excerpt"] == cmd.command.content
@@ -332,3 +332,75 @@ def test_quoted_request_cannot_promote_build_results(api, local, claim):
 
 def test_a_durable_check_procedure_is_not_a_check_result():
     assert not dreaming.TRANSIENT.search("Run the tests before merging.")
+
+
+def test_skip_source_lookup_when_disabled_or_full(api, monkeypatch):
+    evidence = api.execute(session())["receipt"]["evidence_id"]
+    monkeypatch.setattr(api, "source", lambda: pytest.fail("unexpected session scan"))
+    monkeypatch.setenv("SWITCHYARD_DREAM_MODEL", "off")
+    result = api.execute(request("generate"))
+    assert result["generation"]["status"] == "Generation disabled"
+    for _ in range(9):
+        decide(api, stage(api, evidence))
+    monkeypatch.setenv("SWITCHYARD_DREAM_MODEL", TAG)
+    assert len(api.execute(request("generate"))["proposals"]) == 8
+
+
+def test_source_skips_withdrawn_sessions_without_rescanning_documents(api):
+    first = api.execute(session())["receipt"]["evidence_id"]
+    for _ in range(256):
+        key = api.execute(session())["receipt"]["evidence_id"]
+        db.save_deprecated(api.conn, api.evidence([key])[0]["path"], "withdrawn")
+
+    # A full scan per candidate takes over 300k SQLite instructions. Budget
+    # generously for indexed lookups without relying on wall-clock timings.
+    api.conn.set_progress_handler(lambda: 1, 100_000)
+    try:
+        assert api.source()[1] == first
+    finally:
+        api.conn.set_progress_handler(None, 0)
+
+
+@pytest.mark.parametrize("outcome", ["success", "offline", "abstain", "changed"])
+def test_generate_omits_decided_maintenance(api, local, monkeypatch, outcome):
+    evidence = api.execute(session())["receipt"]["evidence_id"]
+    for _ in range(3):
+        decide(api, stage(api, evidence))
+    path = api.conn.execute("PRAGMA database_list").fetchone()[2]
+    original = dreaming.generate
+
+    def race(*args):
+        with closing(sqlite3.connect(path)) as conn:
+            other = MemoryService(conn, api.scope)
+            rejected, _ = other.execute(request("pending"))["proposals"]
+            decide(other, rejected, "reject")
+            if outcome == "changed":
+                other.execute(session("Another session arrived during inference."))
+        if outcome == "offline":
+            raise ConnectionRefusedError
+        if outcome == "abstain":
+            return None, "1" * 64
+        return original(*args)
+
+    monkeypatch.setattr(dreaming, "generate", race)
+    proposals = api.execute(request("generate"))["proposals"]
+    assert proposals == api.execute(request("pending"))["proposals"]
+    assert len(proposals) == (2 if outcome == "success" else 1)
+    assert proposals[-1]["status"] == "superseded"
+
+
+def test_generate_rechecks_maintenance_evidence_during_inference(api, local, monkeypatch):
+    old = api.execute(session("An earlier decision."))["receipt"]["evidence_id"]
+    for _ in range(2):
+        decide(api, stage(api, old))
+    api.execute(session())
+    original = dreaming.generate
+
+    def withdraw(*args):
+        db.save_deprecated(api.conn, api.evidence([old])[0]["path"], "withdrawn")
+        return original(*args)
+
+    monkeypatch.setattr(dreaming, "generate", withdraw)
+    [proposal] = api.execute(request("generate"))["proposals"]
+    assert proposal["generation"]["quote"] == ITEM["quote"]
+    assert api.execute(request("pending"))["stale"] == 1

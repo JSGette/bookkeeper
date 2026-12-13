@@ -188,67 +188,95 @@ class MemoryService:
             ON bk_sessions_v1(scope) WHERE processed IS NULL""")
 
     def source(self):
+        # Resolve the revision first so documents can use its (source, path)
+        # unique index even when many newer sessions have been withdrawn.
+        available = db.deprecation_filter(self.conn, "r")
         return self.conn.execute(
             f"""SELECT s.request_id,e.id,e.text FROM bk_sessions_v1 s
             JOIN evidence_segments e ON s.evidence=e.id
-            JOIN documents d ON d.revision_id=e.revision_id AND d.source=s.scope
-            WHERE s.scope=? AND s.processed IS NULL
-            AND {db.deprecation_filter(self.conn, "d")}
+            JOIN document_revisions r ON r.id=e.revision_id AND r.source=s.scope
+            WHERE s.scope=? AND s.processed IS NULL AND {available}
+            AND EXISTS(SELECT 1 FROM documents d WHERE d.source=r.source
+                       AND d.path=r.path AND d.revision_id=r.id)
             ORDER BY s.rowid DESC LIMIT 1""",
             (self.scope,),
         ).fetchone()
+
+    def still_pending(self, key):
+        row = self.conn.execute(
+            """SELECT body,request_id FROM bk_memory_previews_v1
+            WHERE scope=? AND digest=? AND decision IS NULL""",
+            (self.scope, key),
+        ).fetchone()
+        if not row:
+            return False
+        try:
+            self.recheck(json.loads(row[0]), row[1], key)
+        except Conflict:
+            return False
+        return True
 
     def dream(self):
         model = dreaming.selected()
         with db._write_lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             self.conn.execute(PROPOSALS)
-            self.sessions()
             result = self.plan()
-            source = self.source()
-        result["generation"] = {"model": model, "status": "No new session evidence"}
-        if model == "off":
-            result["generation"]["status"] = "Generation disabled"
-        elif len(result["proposals"]) == 8:
-            result["generation"]["status"] = "Review pending maintenance first"
-        elif source:
-            # Release the SQLite writer during inference. Re-read the same snapshot
-            # before staging. Only one racing caller may consume this evidence.
-            item, info = dreaming.suggest(model, source[2])
-            result["generation"] = info
-            if not item and "model_digest" not in info:
+            source = None
+            if model == "off":
+                status = "Generation disabled"
+            elif len(result["proposals"]) == 8:
+                status = "Review pending maintenance first"
+            else:
+                self.sessions()
+                source = self.source()
+                status = "No new session evidence"
+            if source is None:
+                result["generation"] = {"model": model, "status": status}
                 return result
-            with db._write_lock, self.conn:
-                self.conn.execute("BEGIN IMMEDIATE")
-                key, evidence, _ = source
-                if self.source() != source:
-                    info["status"] = "Session evidence changed"
-                    return result
-                marker = "abstained"
-                if item:
-                    draft = Preview(
-                        op="memory_preview",
-                        kind=item.kind,
-                        content=item.content,
-                        evidence_ids=(evidence,),
-                    )
-                    if UNSAFE.search(item.content):
-                        info["status"] = "Invalid model response"
-                        return result
-                    body = self.proposal(draft)
-                    body["generation"] = {
-                        "model": model,
-                        "model_digest": info["model_digest"],
-                        "quote": item.quote,
-                    }
-                    proposal = self.stage(body)
-                    if proposal:
-                        result["proposals"].insert(0, proposal)
-                    marker = digest([body, None])
-                self.conn.execute(
-                    "UPDATE bk_sessions_v1 SET processed=? WHERE scope=? AND request_id=?",
-                    (marker, self.scope, key),
+
+        # Inference holds neither the SQLite writer nor the process lock.
+        item, info = dreaming.suggest(model, source[2])
+        result["generation"] = info
+        consume = "model_digest" in info
+        with db._write_lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE" if consume else "BEGIN")
+            # A concurrent reviewer may have decided or invalidated a maintenance
+            # proposal, even when inference failed. Recheck only the original set.
+            result["proposals"] = [
+                p for p in result["proposals"] if self.still_pending(p["digest"])
+            ]
+            if not consume:
+                return result
+            key, evidence, _ = source
+            if self.source() != source:
+                info["status"] = "Session evidence changed"
+                return result
+            marker = "abstained"
+            if item:
+                draft = Preview(
+                    op="memory_preview",
+                    kind=item.kind,
+                    content=item.content,
+                    evidence_ids=(evidence,),
                 )
+                if UNSAFE.search(item.content):
+                    info["status"] = "Invalid model response"
+                    return result
+                body = self.proposal(draft)
+                body["generation"] = {
+                    "model": model,
+                    "model_digest": info["model_digest"],
+                    "quote": item.quote,
+                }
+                proposal = self.stage(body)
+                if proposal:
+                    result["proposals"].insert(0, proposal)
+                marker = digest([body, None])
+            self.conn.execute(
+                "UPDATE bk_sessions_v1 SET processed=? WHERE scope=? AND request_id=?",
+                (marker, self.scope, key),
+            )
         return result
 
     def evidence_page(self, cmd):

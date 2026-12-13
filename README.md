@@ -77,9 +77,9 @@ Replies carry the same version and ID plus a scoped `result` or an `error` code.
 A stdio `Busy` error means SQLite could not acquire the lock in time. Retry
 with the same request ID after a delay. Diagnostics go to stderr.
 Python clients can construct `Request` with `Query`, `Evidence`, `Preview`,
-`Decision`, `Session` or `Dream`
-and call `MemoryService(connection, scope).execute(request)` on a dedicated
-idle connection. Pass a tuple for `Preview.evidence_ids` in Python and an
+`Decision`, `Session` or `Dream` and call
+`MemoryService(connection, scope).execute(request)` on a dedicated idle
+connection. Pass a tuple for `Preview.evidence_ids` in Python and an
 array in JSON. Use a current profile with a matching migration checksum.
 The first review operation adds `bk_memory_previews_v1` transactionally.
 The original metadata schema and legacy tools remain compatible.
@@ -131,7 +131,9 @@ installed. No pull, external provider, tool use or background scheduling.
 `SWITCHYARD_DREAM_MODEL` selects a local tag or `off`. See
 [model selection and evaluation](docs/dreaming.md) for defaults and limits.
 
-The planner releases the SQLite writer before inference. A second transaction
+The planner releases the SQLite writer before inference. After inference it
+rechecks the original maintenance proposals, omitting decided or stale items
+even if the model call failed. For a valid suggestion the second transaction
 checks that the evidence is still current, stages a single unverified preview
 and marks its source processed. A valid abstention also consumes the excerpt.
 Invalid output, insufficient free memory and offline models leave it eligible
