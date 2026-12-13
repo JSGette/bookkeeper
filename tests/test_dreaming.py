@@ -336,7 +336,9 @@ def test_a_durable_check_procedure_is_not_a_check_result():
 
 def test_skip_source_lookup_when_disabled_or_full(api, monkeypatch):
     evidence = api.execute(session())["receipt"]["evidence_id"]
-    monkeypatch.setattr(api, "source", lambda: pytest.fail("unexpected session scan"))
+    monkeypatch.setattr(
+        api, "sources", lambda **kw: pytest.fail("unexpected session scan")
+    )
     monkeypatch.setenv("SWITCHYARD_DREAM_MODEL", "off")
     result = api.execute(request("generate"))
     assert result["generation"]["status"] == "Generation disabled"
@@ -389,7 +391,9 @@ def test_generate_omits_decided_maintenance(api, local, monkeypatch, outcome):
     assert proposals[-1]["status"] == "superseded"
 
 
-def test_generate_rechecks_maintenance_evidence_during_inference(api, local, monkeypatch):
+def test_generate_rechecks_maintenance_evidence_during_inference(
+    api, local, monkeypatch
+):
     old = api.execute(session("An earlier decision."))["receipt"]["evidence_id"]
     for _ in range(2):
         decide(api, stage(api, old))
@@ -404,3 +408,217 @@ def test_generate_rechecks_maintenance_evidence_during_inference(api, local, mon
     [proposal] = api.execute(request("generate"))["proposals"]
     assert proposal["generation"]["quote"] == ITEM["quote"]
     assert api.execute(request("pending"))["stale"] == 1
+
+
+OLDER = "Only lowercase hex identifiers are valid for internal tasks."
+
+
+def deep_output():
+    return {
+        "suggestion": {
+            "kind": "decision",
+            "content": "Use lowercase hex for internal task IDs.",
+            "citations": [
+                {"index": 1, "quote": OLDER},
+                {"index": 0, "quote": TEXT},
+            ],
+        }
+    }
+
+
+@pytest.fixture
+def deep(api, local, monkeypatch):
+    monkeypatch.setenv("SWITCHYARD_DEEP_MODEL", TAG)
+    responses, calls = local
+    responses["chat"]["message"]["content"] = json.dumps(deep_output())
+    ids = [
+        api.execute(session(text))["receipt"]["evidence_id"] for text in (OLDER, TEXT)
+    ]
+    return responses, calls, ids
+
+
+def test_deep_review_and_independent_progress(api, deep):
+    responses, calls, ids = deep
+    info = api.execute(request("info"))
+    assert "deep_dream_v1" in info["capabilities"] and info["deep_model"] == TAG
+    cmd = request("generate", tier="deep")
+    [preview] = api.execute(cmd)["proposals"]
+    name, payload = calls[-1]
+    assert name == "chat" and json.loads(payload["messages"][-1]["content"]) == [
+        TEXT,
+        OLDER,
+    ]
+    assert payload["keep_alive"] == 0 and not payload["think"]
+    assert preview["generation"]["citations"] == [
+        {"evidence_id": key, "quote": quote} for key, quote in zip(ids, [OLDER, TEXT])
+    ]
+    assert preview["draft"]["evidence_ids"] == ids
+    assert not api.execute(request("list"))["notes"]
+    assert not api.execute(cmd)["proposals"]
+    assert len([n for n, _ in calls if n == "chat"]) == 1
+    receipt = decide(api, preview)
+    assert receipt["generation"] == {
+        "model": TAG,
+        "model_digest": "1" * 64,
+        "tier": "deep",
+    }
+    assert decide(api, preview) == receipt
+    responses["chat"]["message"]["content"] = json.dumps({"suggestion": ITEM})
+    [single] = api.execute(request("generate"))["proposals"]
+    assert single["draft"]["evidence_ids"] == ids[1:]
+
+
+def test_deep_respects_config_and_scope(api, local, monkeypatch):
+    responses, calls = local
+    monkeypatch.delenv("SWITCHYARD_DEEP_MODEL", raising=False)
+    monkeypatch.setattr(dreaming, "sys", SimpleNamespace(platform="darwin"))
+    assert dreaming.deep_selected() == dreaming.DEEP_MODEL
+    monkeypatch.setattr(dreaming, "sys", SimpleNamespace(platform="win32"))
+    assert dreaming.deep_selected() == "off"
+    monkeypatch.setenv("SWITCHYARD_DEEP_MODEL", TAG)
+    api.execute(session())
+    MemoryService(api.conn, "other").execute(session(OLDER))
+    cmd = request("generate", tier="deep")
+    assert not api.execute(cmd)["proposals"] and not calls
+    api.execute(session(OLDER))
+    monkeypatch.setenv("SWITCHYARD_DREAM_MODEL", "off")
+    assert (
+        api.execute(cmd)["generation"]["status"] == "Generation disabled" and not calls
+    )
+    monkeypatch.setenv("SWITCHYARD_DREAM_MODEL", TAG)
+    responses["tags"]["models"][0]["size"] = 65 * dreaming.GIB
+    assert api.execute(cmd)["generation"]["status"].startswith("Insufficient")
+    assert all(name != "chat" for name, _ in calls)
+    assert len(api.sources(deep=True)) == 2
+    with pytest.raises(ValueError):
+        request("generate", tier="fast")
+
+
+@pytest.mark.parametrize("event", ["new", "withdraw", "compete"])
+def test_deep_revalidates_snapshot(api, deep, monkeypatch, event):
+    _, _, ids = deep
+    original = dreaming.generate
+    cmd = request("generate", tier="deep")
+
+    def change(*args):
+        assert not api.conn.in_transaction
+        monkeypatch.setattr(dreaming, "generate", original)
+        if event == "new":
+            api.execute(session("More recent decision for task IDs."))
+        elif event == "withdraw":
+            db.save_deprecated(api.conn, api.evidence(ids)[0]["path"], "withdrawn")
+        else:
+            assert len(api.execute(cmd)["proposals"]) == 1
+        return original(*args)
+
+    monkeypatch.setattr(dreaming, "generate", change)
+    response = api.execute(cmd)
+    assert not response["proposals"]
+    assert response["generation"]["status"] == "Session evidence changed"
+    assert len(api.execute(request("pending"))["proposals"]) == int(event == "compete")
+
+
+def test_deep_withdrawal_after_preview(api, deep):
+    _, _, ids = deep
+    [preview] = api.execute(request("generate", tier="deep"))["proposals"]
+    db.save_deprecated(api.conn, api.evidence(ids)[1]["path"], "gone")
+    with pytest.raises(Conflict, match="EvidenceChanged"):
+        decide(api, preview)
+
+
+def test_deep_batch_bound_and_retry(api, deep):
+    responses, calls, _ = deep
+    msg = responses["chat"]["message"]
+    for i in range(5):
+        api.execute(session(str(i) + "🙂" * 1199))
+    cmd = request("generate", tier="deep")
+    assert not api.execute(cmd)["proposals"]  # unrelated quotes
+    assert len(api.sources(deep=True)) == 4
+    msg["content"] = '{"suggestion":null}'
+    for n in (4, 3):
+        result = api.execute(cmd)["generation"]
+        assert result["excerpts"] == n and result["status"] == "Model abstained"
+        assert len(json.loads(calls[-1][1]["messages"][1]["content"])) == n
+    assert not api.sources(deep=True)
+    assert api.source()
+
+
+def test_deep_atomic_progress(api, deep):
+    cmd = request("generate", tier="deep")
+    api.enable_deep()
+    api.conn.execute("""CREATE TRIGGER fail_second BEFORE UPDATE OF deep_processed ON bk_sessions_v1
+        WHEN (SELECT count(deep_processed) FROM bk_sessions_v1)=1
+        BEGIN SELECT RAISE(ABORT, 'stop'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        api.execute(cmd)
+    assert len(api.sources(deep=True)) == 2
+    assert not api.execute(request("pending"))["proposals"]
+
+
+def test_fuzz_deep_citations():
+    rng = random.Random(948)
+    for _ in range(3000):
+        obj = deep_output()
+        refs = obj["suggestion"]["citations"]
+        ref = rng.choice(refs)
+        if rng.randrange(2):
+            ref["index"] = rng.choice(
+                [False, True, -1, 2, 3, 4, "0", None, {}, [], 0.0, 0, 1]
+            )
+        else:
+            ref["quote"] = rng.choice(
+                [TEXT, OLDER, TEXT[:10], " " * 12, TEXT + OLDER, None]
+            )
+        try:
+            item = dreaming.parse_deep(json.dumps(obj), (TEXT, OLDER))
+        except (ValueError, dreaming.Skip):
+            assert obj != deep_output() or type(ref["index"]) is not int
+            continue
+        assert obj == deep_output() and type(ref["index"]) is int
+        assert len(item.citations) == 2
+
+
+def test_ambiguous_json_does_not_consume_either_queue(api, deep):
+    responses, _, _ = deep
+    responses["chat"]["message"]["content"] = '{"suggestion": {}, "suggestion": null}'
+    for tier in ("dream", "deep"):
+        result = api.execute(request("generate", tier=tier))
+        assert result["generation"]["status"] == "Invalid model response"
+    assert api.source() and len(api.sources(deep=True)) == 2
+
+
+def test_deep_evaluation(local):
+    from evaluate_dreaming import benchmark, evaluate, score
+
+    responses, _ = local
+    responses["chat"]["message"]["content"] = '{"suggestion":null}'
+    rows = evaluate(TAG, deep=True)
+    assert {row["result"] for row in rows} == {"miss", "correct_abstention"}
+    item = dreaming.parse_deep(json.dumps(deep_output()), (TEXT, OLDER))
+    assert score(item, "lowercase hex") == "grounded"
+    assert score(item, "characters") == "missing_anchor"
+    assert benchmark(100, deep=True)["rejected"] == 50
+
+
+def test_deep_index_and_preexisting_dream_progress(api, deep):
+    responses, _, ids = deep
+    responses["chat"]["message"]["content"] = '{"suggestion":null}'
+    api.execute(request("generate"))
+    assert api.source()[1] == ids[0]
+    with api.conn:
+        api.conn.execute("BEGIN IMMEDIATE")
+        api.enable_deep()
+    assert [row[1] for row in api.sources(deep=True)] == ids[::-1]
+    for i in range(256):
+        api.execute(session(f"Task number {i} uses the canonical task format."))
+    # Select only the newest four. Sorting the entire history or visiting
+    # already reviewed rows exhausts this SQLite instruction budget.
+    for reviewed in (False, True):
+        if reviewed:
+            with api.conn:
+                api.conn.execute("UPDATE bk_sessions_v1 SET deep_processed='abstained'")
+        api.conn.set_progress_handler(lambda: 1, 1500)
+        try:
+            assert len(api.sources(deep=True)) == (0 if reviewed else 4)
+        finally:
+            api.conn.set_progress_handler(None, 0)

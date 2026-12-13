@@ -11,6 +11,8 @@ from typing import Any
 
 import httpx
 
+from .api.dreaming import FAST_MODEL
+
 log = logging.getLogger(__name__)
 
 # Serialise calls per loaded model to avoid cross-profile head-of-line blocking.
@@ -52,10 +54,10 @@ class ModelProfile:
 
 _DEFAULT_PROFILES: dict[str, ModelProfile] = {
     "fast": ModelProfile(
-        name=os.environ.get("OLLAMA_MODEL_FAST", "qwen3-coder:30b"),
+        name=os.environ.get("OLLAMA_MODEL_FAST", FAST_MODEL),
         max_input_chars=80_000,
         timeout_s=float(os.environ.get("OLLAMA_TIMEOUT", "300")),
-        keep_alive=_parse_keep_alive(os.environ.get("OLLAMA_KEEP_ALIVE", "30m")),
+        keep_alive=_parse_keep_alive(os.environ.get("OLLAMA_KEEP_ALIVE", "30s")),
         num_predict=4096,
         num_ctx=32_768,
     ),
@@ -177,6 +179,7 @@ def chat_json(
                 f"{_base_url}/api/chat",
                 json={
                     "model": prof.name,
+                    **({"think": False} if prof.name == FAST_MODEL else {}),
                     "messages": messages,
                     "stream": False,
                     "format": schema,

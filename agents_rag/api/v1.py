@@ -71,6 +71,7 @@ class Session(Input):
 
 class Dream(Input):
     op: Literal["memory_generate"]
+    tier: Literal["dream", "deep"] = "dream"
 
 
 class Preview(Input):
@@ -230,7 +231,22 @@ class MemoryService:
         self.conn.execute("""CREATE INDEX IF NOT EXISTS bk_sessions_ready_v1
             ON bk_sessions_v1(scope) WHERE processed IS NULL""")
 
+    def enable_deep(self):
+        # Called inside BEGIN IMMEDIATE. Older writers name their columns and
+        # leave new sessions eligible for an independent deep review.
+        columns = self.conn.execute("PRAGMA table_info(bk_sessions_v1)")
+        if not any(row[1] == "deep_processed" for row in columns):
+            self.conn.execute(
+                "ALTER TABLE bk_sessions_v1 ADD COLUMN deep_processed TEXT"
+            )
+        self.conn.execute("""CREATE INDEX IF NOT EXISTS bk_sessions_deep_ready_v1
+            ON bk_sessions_v1(scope) WHERE deep_processed IS NULL""")
+
     def source(self):
+        return next(iter(self.sources(deep=False)), None)
+
+    def sources(self, *, deep):
+        pending = "s.deep_processed IS NULL" if deep else "s.processed IS NULL"
         # Resolve the revision first so documents can use its (source, path)
         # unique index even when many newer sessions have been withdrawn.
         available = db.deprecation_filter(self.conn, "r")
@@ -238,12 +254,12 @@ class MemoryService:
             f"""SELECT s.request_id,e.id,e.text FROM bk_sessions_v1 s
             JOIN evidence_segments e ON s.evidence=e.id
             JOIN document_revisions r ON r.id=e.revision_id AND r.source=s.scope
-            WHERE s.scope=? AND s.processed IS NULL AND {available}
+            WHERE s.scope=? AND {pending} AND {available}
             AND EXISTS(SELECT 1 FROM documents d WHERE d.source=r.source
                        AND d.path=r.path AND d.revision_id=r.id)
-            ORDER BY s.rowid DESC LIMIT 1""",
-            (self.scope,),
-        ).fetchone()
+            ORDER BY s.rowid DESC LIMIT ?""",
+            (self.scope, dreaming.BATCH_SIZE if deep else 1),
+        ).fetchall()
 
     def still_pending(self, key):
         row = self.conn.execute(
@@ -259,27 +275,36 @@ class MemoryService:
             return False
         return True
 
-    def dream(self):
-        model = dreaming.selected()
+    def dream(self, tier="dream"):
+        deep = tier == "deep"
+        model = dreaming.deep_selected() if deep else dreaming.selected()
         with db._write_lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             self.conn.execute(PROPOSALS)
             result = self.plan()
-            source = None
+            batch = []
             if model == "off":
                 status = "Generation disabled"
             elif len(result["proposals"]) == 8:
                 status = "Review pending maintenance first"
             else:
                 self.sessions()
-                source = self.source()
-                status = "No new session evidence"
-            if source is None:
-                result["generation"] = {"model": model, "status": status}
+                if deep:
+                    self.enable_deep()
+                batch = self.sources(deep=deep)
+                status = (
+                    "Need at least two unreviewed excerpts"
+                    if deep
+                    else "No new session evidence"
+                )
+            if len(batch) < (2 if deep else 1):
+                result["generation"] = {"tier": tier, "model": model, "status": status}
                 return result
 
         # Inference holds neither the SQLite writer nor the process lock.
-        item, info = dreaming.suggest(model, source[2])
+        source = tuple(row[2] for row in batch) if deep else batch[0][2]
+        item, info = dreaming.suggest(model, source)
+        info.update(tier=tier, excerpts=len(batch))
         result["generation"] = info
         consume = "model_digest" in info
         with db._write_lock, self.conn:
@@ -291,17 +316,26 @@ class MemoryService:
             ]
             if not consume:
                 return result
-            key, evidence, _ = source
-            if self.source() != source:
+            if self.sources(deep=deep) != batch:
                 info["status"] = "Session evidence changed"
                 return result
             marker = "abstained"
             if item:
+                if deep:
+                    citations = [
+                        {"evidence_id": batch[ref.index][1], "quote": ref.quote}
+                        for ref in item.citations
+                    ]
+                    support = {"citations": citations, "tier": tier}
+                    ids = tuple(c["evidence_id"] for c in citations)
+                else:
+                    support = {"quote": item.quote}
+                    ids = (batch[0][1],)
                 draft = Preview(
                     op="memory_preview",
                     kind=item.kind,
                     content=item.content,
-                    evidence_ids=(evidence,),
+                    evidence_ids=ids,
                 )
                 if UNSAFE.search(item.content):
                     info["status"] = "Invalid model response"
@@ -310,15 +344,16 @@ class MemoryService:
                 body["generation"] = {
                     "model": model,
                     "model_digest": info["model_digest"],
-                    "quote": item.quote,
+                    **support,
                 }
                 proposal = self.stage(body)
                 if proposal:
                     result["proposals"].insert(0, proposal)
                 marker = digest([body, None])
-            self.conn.execute(
-                "UPDATE bk_sessions_v1 SET processed=? WHERE scope=? AND request_id=?",
-                (marker, self.scope, key),
+            column = "deep_processed" if deep else "processed"
+            self.conn.executemany(
+                f"UPDATE bk_sessions_v1 SET {column}=? WHERE scope=? AND request_id=?",
+                [(marker, self.scope, row[0]) for row in batch],
             )
         return result
 
@@ -758,7 +793,9 @@ class MemoryService:
                     raise Conflict("EvidenceReviewRequired")
             if "generation" in body:
                 receipt["generation"] = {
-                    k: v for k, v in body["generation"].items() if k != "quote"
+                    k: v
+                    for k, v in body["generation"].items()
+                    if k not in ("quote", "citations")
                 }
             old = refreshed["before"] or {}
             fields = old if refreshed["status"] == "retracted" else refreshed["draft"]
@@ -797,7 +834,7 @@ class MemoryService:
             if cmd.semantic:
                 return self.semantic_search(cmd)
         if isinstance(cmd, Dream):
-            return {"scope": self.scope, **self.dream()}
+            return {"scope": self.scope, **self.dream(cmd.tier)}
         with db._write_lock, self.conn:
             write = cmd.op in (
                 "session_append",
@@ -837,8 +874,10 @@ class MemoryService:
                         "memory_evidence_v1",
                         "session_append",
                         "memory_generate",
+                        "deep_dream_v1",
                     ],
                     "dream_model": dreaming.selected(),
+                    "deep_model": dreaming.deep_selected(),
                 }
             elif cmd.op == "memory_pending":
                 result = self.pending()
