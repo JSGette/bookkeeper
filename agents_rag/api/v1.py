@@ -341,6 +341,11 @@ class MemoryService:
                     info["status"] = "Invalid model response"
                     return result
                 body = self.proposal(draft)
+                if deep:
+                    # Older services copy generation wholesale during recheck
+                    # and would persist citations in receipts. A top-level
+                    # field makes their reconstructed preview fail equality.
+                    body["requires"] = "deep_dream_v1"
                 body["generation"] = {
                     "model": model,
                     "model_digest": info["model_digest"],
@@ -736,6 +741,8 @@ class MemoryService:
             refreshed = self.proposal(draft, body["status"], body["keeper"])
         if "generation" in body:
             refreshed["generation"] = body["generation"]
+            if body["generation"].get("tier") == "deep" and "requires" in body:
+                refreshed["requires"] = "deep_dream_v1"
         if refreshed != body or digest([refreshed, request_id]) != key:
             raise Conflict("PreviewChanged")
         return draft, refreshed

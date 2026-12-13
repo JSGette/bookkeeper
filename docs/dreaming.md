@@ -38,7 +38,11 @@ A proposal needs exact quotes from at least two distinct array positions.
 The service maps positions to evidence IDs and stores them alongside quotes
 in `generation.citations`. Review the claim against the cited evidence before
 acceptance. A matching substring alone cannot establish entailment. The
-receipt omits quotations. A rejected preview remains rejected. Independent
+receipt omits quotations. Deep previews carry a top-level
+`requires: deep_dream_v1` marker. On rollback an older service treats these
+as stale, so it cannot accept them and store the citations in its receipt.
+Return to a Deep-capable version to review them.
+A rejected preview remains rejected. Independent
 passes can still propose similar content.
 
 The first enabled deep pass adds a nullable `deep_processed` column and a

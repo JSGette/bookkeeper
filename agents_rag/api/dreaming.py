@@ -124,7 +124,11 @@ def preflight(model):
     if not match:
         raise Skip("Model not installed")
     size, digest = match["size"], match["digest"]
-    if type(size) is not int or size <= 0 or not re.fullmatch("[0-9a-f]{64}", digest):
+    if (
+        type(size) is not int
+        or not 0 < size < 2**63
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+    ):
         raise Skip("Invalid model metadata")
     info = rpc("show", {"model": model})
     if (

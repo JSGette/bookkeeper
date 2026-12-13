@@ -437,6 +437,16 @@ def deep(api, local, monkeypatch):
     return responses, calls, ids
 
 
+def test_oversized_model_metadata_leaves_both_queues_retryable(api, deep):
+    responses, calls, _ = deep
+    responses["tags"]["models"][0]["size"] = 10**500
+    for tier in ("dream", "deep"):
+        result = api.execute(request("generate", tier=tier))
+        assert result["generation"]["status"] == "Invalid model metadata"
+    assert api.source() and len(api.sources(deep=True)) == 2
+    assert all(name == "tags" for name, _ in calls)
+
+
 def test_deep_review_and_independent_progress(api, deep):
     responses, calls, ids = deep
     info = api.execute(request("info"))
@@ -466,6 +476,21 @@ def test_deep_review_and_independent_progress(api, deep):
     responses["chat"]["message"]["content"] = json.dumps({"suggestion": ITEM})
     [single] = api.execute(request("generate"))["proposals"]
     assert single["draft"]["evidence_ids"] == ids[1:]
+
+
+def test_legacy_recheck_cannot_accept_deep_citations(api, deep):
+    from agents_rag.api.v1 import Preview
+
+    [preview] = api.execute(request("generate", tier="deep"))["proposals"]
+    assert api.pending()["proposals"] == [preview]
+    key = preview.pop("digest")
+    # Pre-Deep services rebuild the draft and copy generation unchanged.
+    # Only a mismatch outside generation prevents them logging the quotes.
+    legacy = api.proposal(Preview.model_validate_json(json.dumps(preview["draft"])))
+    legacy["generation"] = preview["generation"]
+    assert preview != legacy
+    assert preview == {**legacy, "requires": "deep_dream_v1"}
+    assert "citations" not in decide(api, {"digest": key})["generation"]
 
 
 def test_deep_respects_config_and_scope(api, local, monkeypatch):
