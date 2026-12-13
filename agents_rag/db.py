@@ -758,6 +758,15 @@ def get_recent_query_embeddings(
 # Garbage collection
 # ---------------------------------------------------------------------------
 
+def filesystem_documents(conn, source):
+    """Only these bindings are owned by directory scans and garbage collection."""
+    with _write_lock:
+        return conn.execute(
+            """SELECT id, path FROM documents
+               WHERE source=? AND path NOT GLOB 'switchyard://*'""", (source,),
+        ).fetchall()
+
+
 @_atomic
 def gc_source(conn: sqlite3.Connection, source: str, live_paths: set[str]) -> int:
     """Delete documents (and cascading chunks) for paths no longer on disk.
@@ -765,9 +774,7 @@ def gc_source(conn: sqlite3.Connection, source: str, live_paths: set[str]) -> in
     Returns number of documents removed.
     """
     with _write_lock:
-        rows = conn.execute(
-            "SELECT id, path FROM documents WHERE source=?", (source,),
-        ).fetchall()
+        rows = filesystem_documents(conn, source)
         canonical_live = {path.replace("\\", "/") for path in live_paths}
         stale_ids = [doc_id for doc_id, path in rows if path.replace("\\", "/") not in canonical_live]
         if not stale_ids:
@@ -952,13 +959,18 @@ def list_memories(conn, scope: str, *, include_history: bool = False, limit: int
 
 def iter_active_memories(conn, scope: str):
     """Stream current active revisions in one snapshot, newest first."""
+    yield from iter_memories(conn, scope, active_only=True)
+
+
+def iter_memories(conn, scope: str, *, active_only=False, before=None, revision=None):
+    """Stream latest revisions in one snapshot, newest first."""
     with _write_lock:
-        rows = _memory_rows(conn, scope, active_only=True)
+        rows = _memory_rows(conn, scope, active_only=active_only, before=before, revision=revision)
         while page := rows.fetchmany(100):
             yield from _memory_page(conn, scope, page)
 
 
-def _memory_rows(conn, scope, *, include_history=False, active_only=False, limit=None):
+def _memory_rows(conn, scope, *, include_history=False, active_only=False, limit=None, before=None, revision=None):
     sql = """SELECT m.id,m.kind,m.scope,r.id,r.content,r.evidence_ids,
              r.valid_from,r.valid_to,r.status,r.previous_id,r.observed_at FROM memory_entries m
              JOIN memory_revisions r ON r.memory_id=m.id WHERE m.scope=?"""
@@ -966,10 +978,17 @@ def _memory_rows(conn, scope, *, include_history=False, active_only=False, limit
         sql += " AND r.rowid=(SELECT MAX(x.rowid) FROM memory_revisions x WHERE x.memory_id=m.id)"
     if active_only:
         sql += " AND r.status='active'"
+    params = [scope]
+    if revision is not None:
+        sql += " AND r.id=?"
+        params.append(revision)
+    if before is not None:
+        sql += " AND r.rowid < ?"
+        params.append(before)
     sql += " ORDER BY r.rowid DESC"
     if limit is not None:
-        return conn.execute(sql + " LIMIT ?", (scope, limit))
-    return conn.execute(sql, (scope,))
+        return conn.execute(sql + " LIMIT ?", (*params, limit))
+    return conn.execute(sql, params)
 
 
 def _memory_page(conn, scope, rows):

@@ -528,3 +528,112 @@ def test_api_takes_process_lock_before_sqlite(profile):
     api.conn.set_trace_callback(trace)
     api.execute(request("dream"))
     assert locks == [True]
+
+
+def test_truncated_review_requires_every_page_per_digest(profile):
+    api, other = profile
+    text = "😺" * 410 + "\x00" + "я" * 20000 + " отменено"
+    source = _evidence(api.conn, path="long.md", text=text)
+    draft = stage(api, source)
+    second = stage(api, source)
+    key = draft["digest"]
+
+    def read(offset):
+        return api.execute(request("evidence", id=source, preview=key, offset=offset))
+
+    api.execute(request("evidence", id=source))
+    with pytest.raises(Conflict, match="EvidenceReviewRequired"):
+        decide(api, draft)
+    with pytest.raises(Conflict, match="EvidenceReviewRequired"):
+        read(16384)
+    with pytest.raises(Conflict, match="EvidenceUnavailable"):
+        api.execute(request("evidence", id=other, preview=key))
+    read_other = _evidence(api.conn, scope="other")
+    with pytest.raises(Conflict, match="UnknownProposal"):
+        MemoryService(api.conn, "other").execute(
+            request("evidence", id=read_other, preview=key)
+        )
+    page = read(0)
+    with pytest.raises(Conflict, match="EvidenceReviewRequired"):
+        decide(api, draft)
+    assert page["text"] + read(page["next_offset"])["text"] == text
+    assert read(0) == page
+    assert decide(api, draft)["status"] == "active"
+    with pytest.raises(Conflict, match="EvidenceReviewRequired"):
+        decide(api, second)
+    read_second = request("evidence", id=source, preview=second["digest"])
+    api.execute(read_second)
+    decide(api, second, "reject")
+    assert not api.conn.execute("SELECT * FROM bk_evidence_reads_v1").fetchall()
+
+
+def test_retract_preview_receipt_and_conflicts(profile):
+    api, evidence = profile
+    saved = decide(api, stage(api, evidence))
+    args = {"memory_id": saved["id"], "expected_revision": saved["revision_id"]}
+    cmd = request("retract", **args)
+    [withdraw] = api.execute(cmd)["proposals"]
+    assert withdraw["status"] == "retracted"
+    assert withdraw["before"]["revision_id"] == saved["revision_id"]
+    assert api.execute(cmd)["proposals"] == [withdraw]
+    assert decide(api, withdraw, "reject")["decision"] == "reject"
+    assert db.list_memories(api.conn, "docs")[0]["status"] == "active"
+    [stale] = api.execute(request("retract", **args))["proposals"]
+    new = decide(api, stage(api, evidence, content="updated", **args))
+    with pytest.raises(Conflict, match="RevisionConflict"):
+        decide(api, stale)
+    db.save_deprecated(api.conn, "decision.md", "obsolete")
+    [flag] = api.execute(request("dream"))["proposals"]
+    flagged = decide(api, flag)
+    cmd = request(
+        "retract", memory_id=new["id"], expected_revision=flagged["revision_id"]
+    )
+    [withdraw] = api.execute(cmd)["proposals"]
+    receipt = decide(api, withdraw)
+    assert receipt["status"] == "retracted"
+    assert api.execute(cmd)["receipt"] == receipt
+    assert decide(api, withdraw) == receipt
+    assert not api.execute(request("search", eligible_only=True))["notes"]
+    with pytest.raises(Conflict, match="MemoryNotActive"):
+        api.execute(
+            request(
+                "retract", memory_id=new["id"], expected_revision=receipt["revision_id"]
+            )
+        )
+
+
+def test_search_filters_before_paging_and_preserves_latest_revision(profile):
+    api, evidence = profile
+    saved = decide(api, stage(api, evidence, "Кэш"))
+    for i in range(24):
+        db.save_memory(
+            api.conn,
+            scope="docs",
+            kind="fact",
+            content=f"Кэш {i}",
+            evidence_ids=[evidence],
+            valid_to="2000-01-01" if i % 2 else None,
+            valid_from=None if i % 2 else "2999-01-01",
+        )
+    page = api.execute(request("search", query="КЭШ", eligible_only=True))
+    assert [r["revision_id"] for r in page["notes"]] == [saved["revision_id"]]
+    first = api.execute(request("search", query="кэш"))
+    assert first["next_cursor"] == api.execute(request("list"))["next_cursor"]
+    assert len(first["notes"]) == 20
+    with pytest.raises(Conflict, match="InvalidCursor"):
+        MemoryService(api.conn, "other").execute(
+            request("search", cursor=first["next_cursor"])
+        )
+    decide(
+        api,
+        stage(
+            api,
+            evidence,
+            "updated",
+            memory_id=saved["id"],
+            expected_revision=saved["revision_id"],
+        ),
+    )
+    last = api.execute(request("search", query="кэш", cursor=first["next_cursor"]))
+    assert len(last["notes"]) == 4 and last["next_cursor"] is None
+    assert not api.execute(request("search", query=saved["revision_id"]))["notes"]

@@ -326,8 +326,7 @@ def reindex_source(
     if not root.is_dir():
         raise ValueError(f"Source unavailable; retaining existing evidence: {root}")
     state = load_source_state(conn, source_cfg.name)
-    with db._write_lock:
-        existing_paths = {row[0] for row in conn.execute("SELECT path FROM documents WHERE source=?", (source_cfg.name,))}
+    existing_paths = {path for _, path in db.filesystem_documents(conn, source_cfg.name)}
     # Retain old path identities, including paths serialized by Windows versions.
     legacy_aliases = {path.replace("\\", "/"): path for path in sorted(existing_paths)}
     files = {}

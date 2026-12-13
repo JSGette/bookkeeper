@@ -58,8 +58,9 @@ Transcript updates → durable ingestion jobs → atomic evidence + checkpoint c
 
 [Switchyard](https://github.com/JSGette/ws-tools/tree/switchyard) can use
 `agents_rag.api.v1` without FastMCP startup or a network listener.
-This API covers memory review and opt-in session excerpts. Full transcript ingestion, semantic retrieval and
-scheduled consolidation remain outside this interface.
+This API covers memory review, local semantic search over notes and opt-in
+session excerpts. Full transcript ingestion and scheduled consolidation
+remain outside this interface.
 
 A trusted local service starts the installed Bookkeeper Python interpreter
 with `-I -m agents_rag.api.v1 --db ABSOLUTE_PATH --scope SOURCE`. Each child
@@ -76,7 +77,7 @@ profile directory must be trusted. No new tools are registered on MCP.
 Replies carry the same version and ID plus a scoped `result` or an `error` code.
 A stdio `Busy` error means SQLite could not acquire the lock in time. Retry
 with the same request ID after a delay. Diagnostics go to stderr.
-Python clients can construct `Request` with `Query`, `Evidence`, `Preview`,
+Python clients can construct `Request` with `Query`, `Search`, `Retract`, `Evidence`, `Preview`,
 `Decision`, `Session` or `Dream` and call
 `MemoryService(connection, scope).execute(request)` on a dedicated idle
 connection. Pass a tuple for `Preview.evidence_ids` in Python and an
@@ -88,6 +89,8 @@ The original metadata schema and legacy tools remain compatible.
 | --- | --- |
 | `memory_info` | Returns the configured model tag and supported capabilities. |
 | `memory_list` | Lists up to 20 latest memory records and 20 current evidence excerpts from the selected source. Records over 32 KiB are skipped and counted. |
+| `memory_search` | Search latest revisions by Unicode case-insensitive substring in `query` (up to 256 characters) or by full revision ID. An empty query matches all. Pass `next_cursor` as `cursor` with the same filters to read the next 20 matches. Set `eligible_only` to true for current, active, in-period build notes within client limits. Use `semantic: true` to rank eligible notes by meaning. |
+| `memory_retract` | Stage withdrawal of an active or conflicted v1 note using `memory_id` and `expected_revision`. Accept the digest to append a retracted revision. Rejection leaves the note unchanged. |
 | `memory_evidence` | Read a segment by `id`, including historical evidence in this scope. Start at `offset` 0 and concatenate `text` pages until `next_offset` is null. Offsets count Unicode code points. Each page contains up to 16,384 code points. |
 | `memory_preview` | Stages a kind, content of up to 2,000 characters and one to eight distinct current evidence IDs. For edits include both `memory_id` and `expected_revision`. A current source can restore a `conflicted` note to `active` even with unchanged text. Other inactive notes return `MemoryNotActive`. Retry with the same request ID and content. |
 | `memory_dream` | Scans the latest active revisions newest first in batches of 100 until it finds eight proposals or reaches the end. Stale evidence suggests `conflicted`. Exact duplicates suggest `superseded`, retaining the newest identical revision. Equal text with different evidence or validity stays separate. |
@@ -100,7 +103,13 @@ Treat source paths, evidence and memory as untrusted data. Escape control
 and invisible characters when displaying them. Drafts reject Unicode tags,
 zero-width joiners and supplementary variation selectors, which can also
 occur in some scripts and emoji. If `truncated` is true, fetch the full
-segment with `memory_evidence` before accepting. A preview never changes active memory. A repeated
+segment with `memory_evidence` before accepting. Supply the proposal digest in
+`preview` on **each** request, starting at offset 0. Continue with the returned
+`next_offset` until null for every truncated source. Bookkeeper records contiguous
+page delivery per scope, digest and source in `bk_evidence_reads_v1`. Replaying
+pages is safe. Accept returns `EvidenceReviewRequired` for incomplete reads.
+Rejection needs no reads. A decision clears progress. Delivery does not prove
+that a person reviewed the text. A preview never changes active memory. A repeated
 decision returns its durable receipt, even after a later edit. The opposite
 decision on that digest returns `IdempotencyConflict`. Rejection suppresses
 identical dream proposals. Pending bodies contain plaintext evidence excerpts.
@@ -109,12 +118,65 @@ A decision clears the stored body. This does not purge WAL files or backups.
 MCP `save_memory` can write directly without v1 review or its text filter.
 Restrict that tool separately if review is required. To retract a note via
 MCP, submit its existing fields, ID and current revision as `expected_revision`
-with `status="retracted"`. The v1 list has no pagination or search.
+with `status="retracted"`. Switchyard uses the reviewed v1 retraction instead.
+When `memory_list` includes `next_cursor`, continue with `memory_search` and
+that cursor. Pages reflect the latest revisions at request time. Refresh the
+first page to see newer edits. The default search uses literal text without embeddings.
 
 New deprecations for indexed paths are scoped to one source. Legacy
 path-only flags still apply to all matches. Editing a legacy flag for one
 source preserves it on other currently indexed matches. Start the updated
 server to install the additive table and evidence index on existing profiles.
+
+### Semantic memory search
+
+Use a trusted local Sentence Transformers directory with safetensors weights
+and a symmetric sentence encoder. Set `SWITCHYARD_EMBEDDING_MODEL` to its
+absolute path on the Switchyard service and restart it. For example, prepare
+the multilingual model once with the Hugging Face CLI in the Bookkeeper environment.
+
+```sh
+export SWITCHYARD_EMBEDDING_MODEL="$HOME/models/paraphrase-multilingual-MiniLM-L12-v2"
+hf download sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+  --revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
+  --include '*.json' 'model.safetensors' 'sentencepiece.bpe.model' \
+  --local-dir "$SWITCHYARD_EMBEDDING_MODEL"
+```
+
+A client can check `memory_info` for `semantic_search_v1` and send the following command.
+
+```json
+{"op":"memory_search","query":"How do we recover data after a disk failure?","semantic":true}
+```
+
+This mode requires a nonempty query. It ranks the latest active notes with
+current evidence, valid dates and build-compatible limits within the configured
+scope. It embeds note text only. Pending drafts, raw sessions and source
+documents do not enter the ranking. The search uses local CPU inference and
+does not pull models. Missing or incompatible models return `EmbeddingUnavailable`.
+The file index and its `EMBEDDING_MODEL` configuration are independent.
+
+Each result has a `score` in [-1, 1], the highest cosine similarity between
+query and note windows. Higher scores indicate closer matches. This is a
+relative ranking without a relevance cutoff. Ties prefer newer revisions.
+Repeat the query with the returned `next_cursor` as `cursor` for the next 20
+matches. Restart after `InvalidCursor` if the query, model or ranking changes.
+
+The first search creates `bk_memory_vectors_v1` in the profile. Treat cached
+vectors as sensitive. They are keyed by scope and revision and checked against
+a fingerprint of the local model files and libraries. Historical vectors may
+remain in the database. Encoding runs outside SQLite transactions. Completed
+batches survive a timeout, and the next request can reuse them. Every request
+still starts a Python process and loads the encoder.
+
+### Cross-repository checks
+
+With adjacent Bookkeeper and Switchyard checkouts, run
+`bash ../ws-tools/integration/run.sh` from Bookkeeper on Linux with uv.
+The script builds disposable Python 3.13 environments and tests CLI, Qt,
+outbox delivery, reindexing, review and build lookup against the installed API.
+The memory integration workflow uses the Switchyard branch by default.
+For paired changes, pass the other commit as `peer_ref` on manual runs.
 
 ### Session evidence and local dreaming
 
@@ -123,7 +185,10 @@ a virtual `switchyard://` document, revision, evidence segment and scoped
 receipt. Reusing an ID with different content fails. The excerpt is stored
 as plaintext and can appear in evidence lists. It is not embedded or promoted
 to an active memory automatically. Revoking a source hides it from generation.
-Use a dedicated source outside automated directory reconciliation.
+File scans and garbage collection preserve `switchyard://` bindings even
+when session evidence shares a scope with indexed files. Explicit removal
+of a source still revokes its live bindings. Updating cannot restore a binding
+already removed by an earlier release.
 
 Only `memory_generate` contacts Ollama on `127.0.0.1:11434`. Use a trusted
 local installation with cloud features disabled. The model must already be
