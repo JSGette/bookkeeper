@@ -179,8 +179,15 @@ those vectors once the lock is free. Read errors still propagate.
 For repeated searches, check `memory_info` for `semantic_worker_v1` and
 append `--semantic-worker` to the launch command. Send one framed semantic
 search at a time over the same private pipes. Read the complete framed
-response before sending the next request. Close stdin to exit. Other commands
-are rejected. An invalid frame ends the session.
+response before sending the next request. Close stdin to exit. An invalid
+frame ends the session.
+
+Workers advertising `semantic_warmup_v1` also accept the command
+`{"op":"semantic_warmup"}` in the same request envelope. This loads the local
+encoder, runs a fixed probe and returns `ready: true` with the configured scope.
+It does not scan notes or build the vector cache. All other non-search
+commands are rejected by the worker. Switchyard can send this probe during
+startup and stop the process after an idle period.
 
 The worker loads the encoder on demand and keeps it in memory. Every search
 opens a fresh connection, reads current revisions and embeds the new query.
@@ -202,6 +209,19 @@ For a separate relevance check, set `SWITCHYARD_EMBEDDING_MODEL` and run
 the hybrid ranking on 12 queries over 156 synthetic notes. Both rankings
 use the same vectors. The output shows each target's position in the full
 ranking, including positions beyond the first page.
+
+For a local profile, prepare a private JSONL file with one `query` and its
+expected `revision_id` per line. Use the exact revision from a reviewed note
+eligible for semantic search in the selected source. Run from the checkout.
+
+```sh
+python -m tests.benchmark_semantic_quality --db /path/to/bookkeeper.db --scope toolkit --cases /path/to/labels.jsonl
+```
+
+This mode reads an eligible snapshot from the profile in read-only mode,
+then computes vectors in memory with the configured local model. The JSON
+report contains the note count, input line numbers and rank positions.
+It omits text and identifiers. Keep the labels outside source control.
 
 ### Cross-repository checks
 
