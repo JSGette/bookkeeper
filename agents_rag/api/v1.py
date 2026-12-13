@@ -42,6 +42,7 @@ class Query(Input):
 class Search(Input):
     op: Literal["memory_search"]
     query: str = Field(default="", max_length=256)
+    revision_id: Digest | None = None
     cursor: Digest | None = None
     eligible_only: bool = False
     semantic: bool = False
@@ -381,16 +382,15 @@ class MemoryService:
         notes = []
         skipped = 0
         cursor = None
-        # Builds revalidates the selected revision even after newer notes arrive.
-        revision = query if re.fullmatch("[0-9a-f]{64}", query) else None
         for note in db.iter_memories(
             self.conn,
             self.scope,
             active_only=cmd.eligible_only,
             before=before,
-            revision=revision,
+            revision=cmd.revision_id,
         ):
-            if not revision and query not in note["content"].casefold():
+            # A pasted checksum can match literal content even if it is also a revision ID.
+            if query != note["revision_id"] and query not in note["content"].casefold():
                 continue
             if cmd.eligible_only and not eligible(note, now):
                 continue
@@ -607,20 +607,28 @@ class MemoryService:
                 return {"receipt": json.loads(row[3])}
             return {"proposals": [{**json.loads(row[1]), "digest": row[2]}]}
         intent = digest(draft.model_dump(mode="json"))
-        target = "active"
-        if isinstance(draft, Retract):
-            target = "retracted"
-            old = self.current(draft.memory_id, allow_conflicted=True)
-            draft = Preview(
-                op="memory_preview",
-                memory_id=draft.memory_id,
-                expected_revision=draft.expected_revision,
-                kind=old["kind"],
-                content=old["content"],
-                evidence_ids=tuple(old["evidence_ids"]),
-            )
-        body = self.proposal(draft, target)
+        body = (
+            self.retraction(draft)
+            if isinstance(draft, Retract)
+            else self.proposal(draft)
+        )
         return {"proposals": [self.stage(body, request_id, intent=intent)]}
+
+    def retraction(self, cmd):
+        # Only the identity is supplied by the caller. Legacy MCP content need
+        # not pass new-draft rules, but the complete proposal must fit stage().
+        old = self.current(cmd.memory_id, allow_conflicted=True)
+        if old["revision_id"] != cmd.expected_revision:
+            raise Conflict("RevisionConflict")
+        return {
+            "scope": self.scope,
+            "draft": cmd.model_dump(mode="json"),
+            "before": old,
+            "evidence": self.evidence(dict.fromkeys(old["evidence_ids"])),
+            "status": "retracted",
+            "keeper": None,
+            "verification": "unverified",
+        }
 
     def plan(self):
         # Never infer new content. Preserve independent evidence and validity windows.
@@ -673,8 +681,13 @@ class MemoryService:
         return {"proposals": results, "skipped": skipped}
 
     def recheck(self, body, request_id, key):
-        draft = Preview.model_validate_json(json.dumps(body["draft"]))
-        refreshed = self.proposal(draft, body["status"], body["keeper"])
+        if body["draft"]["op"] == "memory_retract":
+            draft = Retract.model_validate(body["draft"])
+            refreshed = self.retraction(draft)
+        else:
+            # Also accept previously staged retractions with the old preview shape.
+            draft = Preview.model_validate_json(json.dumps(body["draft"]))
+            refreshed = self.proposal(draft, body["status"], body["keeper"])
         if "generation" in body:
             refreshed["generation"] = body["generation"]
         if refreshed != body or digest([refreshed, request_id]) != key:
@@ -737,13 +750,14 @@ class MemoryService:
                     k: v for k, v in body["generation"].items() if k != "quote"
                 }
             old = refreshed["before"] or {}
+            fields = old if refreshed["status"] == "retracted" else refreshed["draft"]
             receipt.update(
                 db.save_memory(
                     self.conn,
-                    kind=draft.kind,
+                    kind=fields["kind"],
                     scope=self.scope,
-                    content=draft.content,
-                    evidence_ids=list(draft.evidence_ids),
+                    content=fields["content"],
+                    evidence_ids=fields["evidence_ids"],
                     memory_id=draft.memory_id,
                     expected_revision=draft.expected_revision,
                     status=body["status"],
@@ -766,8 +780,11 @@ class MemoryService:
         cmd = request.command
         if self.conn.in_transaction:
             raise Conflict("ConnectionInUse")
-        if isinstance(cmd, Search) and cmd.semantic:
-            return self.semantic_search(cmd)
+        if isinstance(cmd, Search):
+            if cmd.revision_id and (cmd.query or cmd.cursor or cmd.semantic):
+                raise Conflict("InvalidSearch")
+            if cmd.semantic:
+                return self.semantic_search(cmd)
         if isinstance(cmd, Dream):
             return {"scope": self.scope, **self.dream()}
         with db._write_lock, self.conn:
@@ -798,6 +815,7 @@ class MemoryService:
                 result = {
                     "capabilities": [
                         "memory_search",
+                        "revision_lookup_v1",
                         "semantic_search_v1",
                         "memory_retract",
                         "evidence_review_v1",

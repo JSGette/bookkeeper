@@ -637,3 +637,94 @@ def test_search_filters_before_paging_and_preserves_latest_revision(profile):
     last = api.execute(request("search", query="кэш", cursor=first["next_cursor"]))
     assert len(last["notes"]) == 4 and last["next_cursor"] is None
     assert not api.execute(request("search", query=saved["revision_id"]))["notes"]
+
+
+@pytest.mark.parametrize("text", ["x" * 2001, "Разработчик 👩‍💻"])
+def test_mcp_retraction_does_not_revalidate_legacy_content(profile, text):
+    api, evidence = profile
+    saved = db.save_memory(
+        api.conn,
+        kind="fact",
+        scope="docs",
+        content=text,
+        evidence_ids=[evidence],
+        valid_from="2000-01-01",
+    )
+    args = {"memory_id": saved["id"], "expected_revision": saved["revision_id"]}
+    with pytest.raises(ValueError):
+        stage(api, evidence, content=text)
+    cmd = request("retract", **args)
+    [proposal] = api.execute(cmd)["proposals"]
+    assert proposal["draft"] == {"op": "memory_retract", **args}
+    assert api.execute(request("pending"))["proposals"] == [proposal]
+    assert proposal["before"]["content"] == text
+    assert decide(api, proposal)["status"] == "retracted"
+    [new, old] = db.list_memories(api.conn, "docs", include_history=True)
+    assert new["previous_revision"] == old["revision_id"] == saved["revision_id"]
+    for field in ("kind", "content", "valid_from", "valid_to", "evidence_ids"):
+        assert old[field] == new[field]
+
+
+def test_mcp_retraction_preserves_evidence_and_checks_size(profile):
+    api, evidence = profile
+    ids = [evidence] + [_evidence(api.conn, path=f"{i}.md") for i in range(8)]
+
+    def save(text):
+        row = db.save_memory(
+            api.conn, kind="fact", scope="docs", content=text, evidence_ids=ids
+        )
+        return request(
+            "retract", memory_id=row["id"], expected_revision=row["revision_id"]
+        )
+
+    [withdraw] = api.execute(save("many sources"))["proposals"]
+    assert [span["id"] for span in withdraw["evidence"]] == ids
+    assert decide(api, withdraw)["status"] == "retracted"
+    with pytest.raises(Conflict, match="PreviewTooLarge"):
+        api.execute(save("a" * 110000))
+
+
+def test_checksum_in_text_and_exact_revision_lookup(profile):
+    api, evidence = profile
+    saved = decide(api, stage(api, evidence))
+    key = saved["revision_id"]
+    copied = decide(api, stage(api, evidence, "checksum " + key))
+    assert [
+        n["revision_id"]
+        for n in api.execute(request("search", query=key.upper()))["notes"]
+    ] == [copied["revision_id"], key]
+    [exact] = api.execute(request("search", revision_id=key, eligible_only=True))[
+        "notes"
+    ]
+    assert exact["revision_id"] == key
+    assert not MemoryService(api.conn, "other").execute(
+        request("search", revision_id=key)
+    )["notes"]
+    for extra in ({"query": key}, {"cursor": key}, {"semantic": True}):
+        with pytest.raises(Conflict, match="InvalidSearch"):
+            api.execute(request("search", revision_id=key, **extra))
+    decide(
+        api,
+        stage(api, evidence, "edited", memory_id=saved["id"], expected_revision=key),
+    )
+    assert not api.execute(request("search", revision_id=key))["notes"]
+    assert len(api.execute(request("search", query=key))["notes"]) == 1
+
+
+def test_retraction_staged_by_previous_client_still_works(profile):
+    api, evidence = profile
+    saved = decide(api, stage(api, evidence))
+    old_shape = request(
+        "preview",
+        kind="procedure",
+        content="Do this",
+        evidence_ids=[evidence],
+        memory_id=saved["id"],
+        expected_revision=saved["revision_id"],
+    )
+    with api.conn:
+        proposal = api.stage(
+            api.proposal(old_shape.command, "retracted"), old_shape.request_id
+        )
+    assert api.execute(request("pending"))["proposals"] == [proposal]
+    assert decide(api, proposal)["status"] == "retracted"
