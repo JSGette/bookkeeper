@@ -955,3 +955,19 @@ def test_restart_keeps_unknown_or_unrelated_embeddings_lexical(tmp_path, monkeyp
         lexical = json.loads(_call(app, "query_knowledge_base", query="automobile"))
         assert [item["path"] for item in lexical["results"]] == ["a.md"]
         assert lexical["results"][0]["cosine_similarity"] is None
+
+
+def test_deprecate_doc_requires_source_for_shared_path(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "guide.md").write_text("# Setup\n\nsetup instructions")
+    mcp = _build_app(tmp_path, {"sources": [
+        {"name": name, "path": str(tmp_path / name), "file_types": [".md"]}
+        for name in ("docs", "other")
+    ]})
+    args = {"path": "guide.md", "reason": "outdated"}
+    assert "source" in json.loads(_call(mcp, "deprecate_doc", **args))["error"]
+    assert json.loads(_call(mcp, "deprecate_doc", source="other", **args))["status"] == "deprecated"
+    for source in ("docs", "other"):
+        results = json.loads(_call(mcp, "query_knowledge_base", query="setup", source=source))["results"]
+        assert results and all(bool(r.get("deprecated")) == (source == "other") for r in results)
