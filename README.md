@@ -63,7 +63,7 @@ session excerpts. Full transcript ingestion and scheduled consolidation
 remain outside this interface.
 
 A trusted local service starts the installed Bookkeeper Python interpreter
-with `-I -m agents_rag.api.v1 --db ABSOLUTE_PATH --scope SOURCE`. Each child
+with `-I -m agents_rag.api.v1 --db ABSOLUTE_PATH --scope SOURCE`. By default a child
 handles one request and exits. Private stdin and stdout carry one big-endian
 four-byte length followed by UTF-8 JSON, up to 1 MiB. Close stdin after the
 request. The caller chooses a trusted interpreter, initialized profile and
@@ -157,8 +157,13 @@ does not pull models. Missing or incompatible models return `EmbeddingUnavailabl
 The file index and its `EMBEDDING_MODEL` configuration are independent.
 
 Each result has a `score` in [-1, 1], the highest cosine similarity between
-query and note windows. Higher scores indicate closer matches. This is a
-relative ranking without a relevance cutoff. Ties prefer newer revisions.
+query and note windows. With `semantic_rank_v1`, display results in the
+returned order. The additional `rank_score` in [-1.5, 1] determines that order.
+Matching normalized words and character trigrams boost the cosine score
+by up to 26% of its distance to 1. Near copies of a higher-ranked template
+receive a 0.5 penalty. The comparison uses overlapping character trigrams
+and ignores counters in longer templates. Similar notes remain accessible
+through pagination. Ties prefer newer revisions. There is no relevance cutoff.
 Repeat the query with the returned `next_cursor` as `cursor` for the next 20
 matches. Restart after `InvalidCursor` if the query, model or ranking changes.
 
@@ -166,8 +171,37 @@ The first search creates `bk_memory_vectors_v1` in the profile. Treat cached
 vectors as sensitive. They are keyed by scope and revision and checked against
 a fingerprint of the local model files and libraries. Historical vectors may
 remain in the database. Encoding runs outside SQLite transactions. Completed
-batches survive a timeout, and the next request can reuse them. Every request
-still starts a Python process and loads the encoder.
+batches survive a timeout, and the next request can reuse them.
+If another writer holds the SQLite lock, search uses any available cached
+vectors and computes missing ones in memory. A later search can persist
+those vectors once the lock is free. Read errors still propagate.
+
+For repeated searches, check `memory_info` for `semantic_worker_v1` and
+append `--semantic-worker` to the launch command. Send one framed semantic
+search at a time over the same private pipes. Read the complete framed
+response before sending the next request. Close stdin to exit. Other commands
+are rejected. An invalid frame ends the session.
+
+The worker loads the encoder on demand and keeps it in memory. Every search
+opens a fresh connection, reads current revisions and embeds the new query.
+Changes to the model files' names, identities, sizes or timestamps trigger
+a reload and a fresh content fingerprint. Restart the service after updating
+the Python environment or changing model settings.
+
+#### Fuzzing search inputs and cached vectors
+
+From the checkout, run `python -m tests.fuzz_semantic --seed 71300 --cases 50000`
+with the Bookkeeper interpreter. This exercises multi-frame reads, malformed
+input, vector decoding and ranking invariants using generated data. It requires no model or
+profile. Replay a failing case with its reported seed and `--cases 1`.
+Invalid cached values, including non-binary SQLite values, are treated as
+missing vectors and rebuilt during search.
+
+For a separate relevance check, set `SWITCHYARD_EMBEDDING_MODEL` and run
+`python -m tests.benchmark_semantic_quality`. It compares raw cosine and
+the hybrid ranking on 12 queries over 156 synthetic notes. Both rankings
+use the same vectors. The output shows each target's position in the full
+ranking, including positions beyond the first page.
 
 ### Cross-repository checks
 
