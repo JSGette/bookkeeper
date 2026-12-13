@@ -43,7 +43,7 @@ Transcript updates → durable ingestion jobs → atomic evidence + checkpoint c
 | `get_full_document(path, source)` | Read registered source content within configured roots; use evidence IDs when the exact retrieved revision matters |
 | `reindex(source)` | Process changed source content/configuration and rebuild affected embeddings; session evidence is preserved |
 | `list_sources()` | Show configured sources and chunk counts |
-| `deprecate_doc(path, reason, undeprecate)` | Mark/unmark a doc as outdated |
+| `deprecate_doc(path, reason, undeprecate, source)` | Mark or restore a document. Specify `source` when several sources share the path. |
 | `save_session(title, summary, ...)` | Persist a structured session summary for future retrieval |
 | `distill_transcripts()` | Scan transcript directories and enqueue changed complete evidence for durable indexing |
 | `retry_ingestion()` | Queue failed or pending durable transcript jobs again; checkpoints advance with successful persistence |
@@ -74,9 +74,13 @@ profile directory must be trusted. No new tools are registered on MCP.
 ```
 
 Replies carry the same version and ID plus a scoped `result` or an `error` code.
-Python clients can construct `Request` with `Query`, `Preview` or `Decision`
+A stdio `Busy` error means SQLite could not acquire the lock in time. Retry
+with the same request ID after a delay. Diagnostics go to stderr.
+Python clients can construct `Request` with `Query`, `Evidence`, `Preview`,
+`Decision`, `Session` or `Dream`
 and call `MemoryService(connection, scope).execute(request)` on a dedicated
-idle connection. Use a current profile with a matching migration checksum.
+idle connection. Pass a tuple for `Preview.evidence_ids` in Python and an
+array in JSON. Use a current profile with a matching migration checksum.
 The first review operation adds `bk_memory_previews_v1` transactionally.
 The original metadata schema and legacy tools remain compatible.
 
@@ -84,19 +88,33 @@ The original metadata schema and legacy tools remain compatible.
 | --- | --- |
 | `memory_info` | Returns the configured model tag and supported capabilities. |
 | `memory_list` | Lists up to 20 latest memory records and 20 current evidence excerpts from the selected source. Records over 32 KiB are skipped and counted. |
-| `memory_preview` | Stages a kind, content of up to 2,000 characters and one to eight distinct current evidence IDs. For edits include both `memory_id` and `expected_revision`. Retry with the same request ID and content. |
-| `memory_dream` | Scans at most 100 current records, returning up to eight deterministic proposals. Stale evidence suggests `conflicted`. Exact duplicates suggest `superseded`, retaining the newest identical revision. Equal text with different evidence or validity stays separate. |
+| `memory_evidence` | Read a segment by `id`, including historical evidence in this scope. Start at `offset` 0 and concatenate `text` pages until `next_offset` is null. Offsets count Unicode code points. Each page contains up to 16,384 code points. |
+| `memory_preview` | Stages a kind, content of up to 2,000 characters and one to eight distinct current evidence IDs. For edits include both `memory_id` and `expected_revision`. A current source can restore a `conflicted` note to `active` even with unchanged text. Other inactive notes return `MemoryNotActive`. Retry with the same request ID and content. |
+| `memory_dream` | Scans the latest active revisions newest first in batches of 100 until it finds eight proposals or reaches the end. Stale evidence suggests `conflicted`. Exact duplicates suggest `superseded`, retaining the newest identical revision. Equal text with different evidence or validity stays separate. |
 | `session_append` | Append one session milestone as evidence. Supply `origin` (build or chat), `session_id` (32 lowercase hex digits), a positive integer `milestone` and `content` (1–1,200 characters). Retry the identical payload with the same request ID to obtain the original evidence ID. |
 | `memory_generate` | Run the maintenance rules and, if space remains, generate one new preview from the most recent unprocessed session excerpt. Returns the model tag and status even when generation is skipped. |
-| `memory_pending` | Returns the eight newest undecided proposals. Decide them to expose older pending items. |
+| `memory_pending` | Returns up to eight newest proposals that still pass acceptance checks. `total` counts all undecided proposals and `stale` counts those currently hidden. A hidden proposal can still be rejected by digest. |
 | `memory_decide` | Supply `digest` and `decision` of `accept` or `reject`. Accept rechecks the original version, evidence, and any retained duplicate. A transaction commits one unverified revision and the receipt together. |
 
-Treat memory and excerpts as untrusted data. Review the content and supporting
-sources before accepting. A preview never changes active memory. A repeated
+Treat source paths, evidence and memory as untrusted data. Escape control
+and invisible characters when displaying them. Drafts reject Unicode tags,
+zero-width joiners and supplementary variation selectors, which can also
+occur in some scripts and emoji. If `truncated` is true, fetch the full
+segment with `memory_evidence` before accepting. A preview never changes active memory. A repeated
 decision returns its durable receipt, even after a later edit. The opposite
 decision on that digest returns `IdempotencyConflict`. Rejection suppresses
 identical dream proposals. Pending bodies contain plaintext evidence excerpts.
 A decision clears the stored body. This does not purge WAL files or backups.
+
+MCP `save_memory` can write directly without v1 review or its text filter.
+Restrict that tool separately if review is required. To retract a note via
+MCP, submit its existing fields, ID and current revision as `expected_revision`
+with `status="retracted"`. The v1 list has no pagination or search.
+
+New deprecations for indexed paths are scoped to one source. Legacy
+path-only flags still apply to all matches. Editing a legacy flag for one
+source preserves it on other currently indexed matches. Start the updated
+server to install the additive table and evidence index on existing profiles.
 
 ### Session evidence and local dreaming
 
@@ -122,10 +140,12 @@ exactly. Check that the quote actually supports the proposed claim before
 accepting. The preview includes model tag, manifest digest and quote. Acceptance
 retains the model identity in the receipt.
 
-Run `python -m pytest -q tests/test_memory_api.py tests/test_memory.py` and
+After `pip install -e ".[test]"`, run
+`python -m pytest -q tests/test_memory_api.py tests/test_memory.py tests/test_dreaming.py` and
 `python benchmark_memory.py --samples 30` from the checkout. The benchmark
 times the in-process planner on 100 synthetic notes, including shared 4 MiB
-sources and exact duplicates. It excludes child startup and network latency.
+sources. The duplicate scenario stages eight new proposals per sample after
+scanning all 100 records. Timings exclude child startup and network latency.
 
 ## Setup
 

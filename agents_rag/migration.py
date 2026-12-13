@@ -209,7 +209,8 @@ def _import_flat(conn, source, *, batch_size, interrupt_after=None):
         deprecated = source / "deprecated.json"
         if deprecated.exists():
             for path,reason in json.loads(deprecated.read_text(encoding="utf-8")).items():
-                db.save_deprecated(conn,path,reason)
+                # This legacy format only recorded a path, even for shared names.
+                conn.execute("INSERT OR REPLACE INTO deprecated(path,reason) VALUES (?,?)", (path,reason))
         for path in (source / "transcripts").glob("*.state.json"):
             payload = path.read_text(encoding="utf-8")
             json.loads(payload)

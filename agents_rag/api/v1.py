@@ -9,6 +9,7 @@ import re
 import sqlite3
 import struct
 import sys
+import traceback
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Literal
@@ -23,7 +24,9 @@ Digest = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 Kind = Literal["fact", "decision", "preference", "procedure"]
 SCOPE = re.compile(r"[\w.-]{1,128}")
 UNSAFE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u2028-\u202e\u2066-\u2069]|\r(?!\n)"
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u2028-\u202e\u2066-\u2069"
+    r"\u00ad\u061c\u200b-\u200f\u2060-\u2064\ufeff"
+    r"\U000e0000-\U000e007f\U000e0100-\U000e01ef]|\r(?!\n)"
 )
 
 
@@ -33,6 +36,12 @@ class Input(BaseModel):
 
 class Query(Input):
     op: Literal["memory_info", "memory_list", "memory_pending", "memory_dream"]
+
+
+class Evidence(Input):
+    op: Literal["memory_evidence"]
+    id: Digest
+    offset: int = Field(default=0, ge=0, le=2**31 - 1)
 
 
 class Session(Input):
@@ -66,7 +75,7 @@ class Request(Input):
     version: Literal[1]
     request_id: str = Field(pattern="^[a-f0-9]{32}$")
     command: Annotated[
-        Query | Preview | Decision | Session | Dream, Field(discriminator="op")
+        Query | Evidence | Preview | Decision | Session | Dream, Field(discriminator="op")
     ]
 
 
@@ -180,18 +189,18 @@ class MemoryService:
 
     def source(self):
         return self.conn.execute(
-            """SELECT s.request_id,e.id,e.text FROM bk_sessions_v1 s
+            f"""SELECT s.request_id,e.id,e.text FROM bk_sessions_v1 s
             JOIN evidence_segments e ON s.evidence=e.id
             JOIN documents d ON d.revision_id=e.revision_id AND d.source=s.scope
             WHERE s.scope=? AND s.processed IS NULL
-            AND NOT EXISTS(SELECT 1 FROM deprecated WHERE path=d.path)
+            AND {db.deprecation_filter(self.conn, "d")}
             ORDER BY s.rowid DESC LIMIT 1""",
             (self.scope,),
         ).fetchone()
 
     def dream(self):
         model = dreaming.selected()
-        with self.conn:
+        with db._write_lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             self.conn.execute(PROPOSALS)
             self.sessions()
@@ -209,7 +218,7 @@ class MemoryService:
             result["generation"] = info
             if not item and "model_digest" not in info:
                 return result
-            with self.conn:
+            with db._write_lock, self.conn:
                 self.conn.execute("BEGIN IMMEDIATE")
                 key, evidence, _ = source
                 if self.source() != source:
@@ -242,14 +251,37 @@ class MemoryService:
                 )
         return result
 
+    def evidence_page(self, cmd):
+        row = self.conn.execute(
+            """SELECT e.text,r.id FROM evidence_segments e
+               JOIN document_revisions r ON r.id=e.revision_id
+               WHERE e.id=? AND r.source=?""",
+            (cmd.id, self.scope),
+        ).fetchone()
+        if not row:
+            raise Conflict("EvidenceUnavailable")
+        # Slice by Unicode code point, including embedded NULs (SQLite substr
+        # on TEXT would stop there). Even fully escaped pages fit one frame.
+        text, revision = row
+        end = cmd.offset + 16384
+        return {
+            "id": cmd.id,
+            "revision": revision,
+            "offset": cmd.offset,
+            "text": text[cmd.offset : end],
+            "next_offset": end if end < len(text) else None,
+        }
+
     def evidence(self, ids):
+        available = db.deprecation_filter(self.conn, "r")
         spans = []
         for key in ids:
             row = self.conn.execute(
-                """SELECT r.path, r.id,
-                 substr(e.text,1,CASE WHEN r.path LIKE 'switchyard://%' THEN 1200 ELSE 400 END), length(e.text),
+                f"""SELECT r.path, r.id,
+                 substr(e.text,1,CASE WHEN r.path LIKE 'switchyard://%' THEN 1200 ELSE 400 END),
+                 length(e.text), instr(e.text,char(0))>0,
                  EXISTS(SELECT 1 FROM documents d WHERE d.source=r.source AND d.path=r.path
-                     AND d.revision_id=r.id) AND NOT EXISTS(SELECT 1 FROM deprecated WHERE path=r.path)
+                     AND d.revision_id=r.id) AND {available}
                  FROM evidence_segments e JOIN document_revisions r ON e.revision_id=r.id
                  WHERE e.id=? AND r.source=?""",
                 (key, self.scope),
@@ -262,22 +294,26 @@ class MemoryService:
                     "path": row[0][:512],
                     "revision": row[1],
                     "excerpt": row[2],
-                    "truncated": row[3] > len(row[2]),
-                    "current": bool(row[4]),
+                    "truncated": row[3] > len(row[2]) or bool(row[4]),
+                    "current": bool(row[5]),
                 }
             )
         return spans
 
-    def current(self, memory_id):
+    def current(self, memory_id, *, allow_conflicted=False):
         row = self.conn.execute(
             """SELECT m.id,m.kind,r.id,r.content,r.evidence_ids,r.status,r.valid_from,r.valid_to
             FROM memory_entries m JOIN memory_revisions r ON m.id=r.memory_id
             WHERE m.scope=? AND m.id=? ORDER BY r.rowid DESC LIMIT 1""",
             (self.scope, memory_id),
         ).fetchone()
-        if not row or row[5] != "active":
+        if not row:
             raise Conflict("RevisionConflict")
+        if row[5] != "active" and not (allow_conflicted and row[5] == "conflicted"):
+            raise Conflict("MemoryNotActive")
         return {
+            # Preserve the digest of already staged active edits.
+            **({"status": row[5]} if row[5] != "active" else {}),
             "id": row[0],
             "kind": row[1],
             "revision_id": row[2],
@@ -296,14 +332,18 @@ class MemoryService:
             raise Conflict("InvalidDraft")
         if (draft.memory_id is None) != (draft.expected_revision is None):
             raise Conflict("RevisionRequired")
-        old = self.current(draft.memory_id) if draft.memory_id else None
+        old = (
+            self.current(draft.memory_id, allow_conflicted=target == "active")
+            if draft.memory_id
+            else None
+        )
         if old and (
             draft.expected_revision != old["revision_id"] or draft.kind != old["kind"]
         ):
             raise Conflict("RevisionConflict")
         if (
             old
-            and target == "active"
+            and old.get("status", "active") == target
             and old["content"] == draft.content
             and list(draft.evidence_ids) == old["evidence_ids"]
         ):
@@ -382,13 +422,11 @@ class MemoryService:
 
     def plan(self):
         # Never infer new content. Preserve independent evidence and validity windows.
-        records = db.list_memories(self.conn, self.scope, limit=100)
+        records = db.iter_active_memories(self.conn, self.scope)
         seen = {}
         results = []
         skipped = 0
         for note in records:
-            if note["status"] != "active":
-                continue
             try:
                 draft = Preview(
                     op="memory_preview",
@@ -432,6 +470,38 @@ class MemoryService:
                     break
         return {"proposals": results, "skipped": skipped}
 
+    def recheck(self, body, request_id, key):
+        draft = Preview.model_validate_json(json.dumps(body["draft"]))
+        refreshed = self.proposal(draft, body["status"], body["keeper"])
+        if "generation" in body:
+            refreshed["generation"] = body["generation"]
+        if refreshed != body or digest([refreshed, request_id]) != key:
+            raise Conflict("PreviewChanged")
+        return draft, refreshed
+
+    def pending(self):
+        proposals = []
+        total = stale = 0
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='bk_memory_previews_v1'"
+        ).fetchone():
+            rows = self.conn.execute(
+                """SELECT digest,body,request_id FROM bk_memory_previews_v1
+                WHERE scope=? AND decision IS NULL ORDER BY rowid DESC""",
+                (self.scope,),
+            )
+            for key, raw, request_id in rows:
+                total += 1
+                body = json.loads(raw)
+                try:
+                    self.recheck(body, request_id, key)
+                except Conflict:
+                    stale += 1
+                    continue
+                if len(proposals) < 8:
+                    proposals.append({**body, "digest": key})
+        return {"proposals": proposals, "total": total, "stale": stale}
+
     def decide(self, command):
         row = self.conn.execute(
             """SELECT body,request_id,decision,receipt FROM bk_memory_previews_v1
@@ -447,15 +517,11 @@ class MemoryService:
         receipt = {"digest": command.digest, "decision": command.decision}
         if command.decision == "accept":
             body = json.loads(row[0])
-            draft = Preview.model_validate_json(json.dumps(body["draft"]))
-            refreshed = self.proposal(draft, body["status"], body["keeper"])
+            draft, refreshed = self.recheck(body, row[1], command.digest)
             if "generation" in body:
-                refreshed["generation"] = body["generation"]
                 receipt["generation"] = {
                     k: v for k, v in body["generation"].items() if k != "quote"
                 }
-            if digest([refreshed, row[1]]) != command.digest:
-                raise Conflict("PreviewChanged")
             old = refreshed["before"] or {}
             receipt.update(
                 db.save_memory(
@@ -484,7 +550,7 @@ class MemoryService:
             raise Conflict("ConnectionInUse")
         if isinstance(cmd, Dream):
             return {"scope": self.scope, **self.dream()}
-        with self.conn:
+        with db._write_lock, self.conn:
             write = cmd.op in (
                 "session_append",
                 "memory_preview",
@@ -499,6 +565,8 @@ class MemoryService:
                 result = self.append(cmd, request.request_id)
             elif isinstance(cmd, Preview):
                 result = self.preview(cmd, request.request_id)
+            elif isinstance(cmd, Evidence):
+                result = self.evidence_page(cmd)
             elif isinstance(cmd, Decision):
                 result = self.decide(cmd)
             elif cmd.op == "memory_dream":
@@ -508,36 +576,22 @@ class MemoryService:
                     "capabilities": [
                         "memory_v1",
                         "dream_preview_v1",
+                        "memory_evidence_v1",
                         "session_append",
                         "memory_generate",
                     ],
                     "dream_model": dreaming.selected(),
                 }
             elif cmd.op == "memory_pending":
-                exists = self.conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='bk_memory_previews_v1'"
-                ).fetchone()
-                rows = (
-                    self.conn.execute(
-                        """SELECT digest,body FROM bk_memory_previews_v1
-                    WHERE scope=? AND decision IS NULL ORDER BY rowid DESC LIMIT 8""",
-                        (self.scope,),
-                    )
-                    if exists
-                    else ()
-                )
-                result = {
-                    "proposals": [
-                        {**json.loads(body), "digest": key} for key, body in rows
-                    ]
-                }
+                result = self.pending()
             else:
+                available = db.deprecation_filter(self.conn, "d")
                 ids = [
                     r[0]
                     for r in self.conn.execute(
-                        """SELECT e.id FROM evidence_segments e
+                        f"""SELECT e.id FROM evidence_segments e
                     JOIN documents d ON e.revision_id=d.revision_id WHERE d.source=?
-                    AND NOT EXISTS(SELECT 1 FROM deprecated WHERE path=d.path)
+                    AND {available}
                     ORDER BY e.rowid DESC LIMIT 20""",
                         (self.scope,),
                     )
@@ -576,6 +630,16 @@ def main():
     except Conflict as exc:
         frame = encode(
             {"version": 1, "request_id": response["request_id"], "error": str(exc)}
+        )
+    except sqlite3.OperationalError as exc:
+        traceback.print_exc(file=sys.stderr)
+        busy = getattr(exc, "sqlite_errorname", "").startswith("SQLITE_BUSY")
+        frame = encode(
+            {
+                "version": 1,
+                "request_id": response["request_id"],
+                "error": "Busy" if busy else "InvalidRequestOrProfile",
+            }
         )
     except (ValueError, TypeError, KeyError, RecursionError, sqlite3.Error, OSError):
         frame = encode(
