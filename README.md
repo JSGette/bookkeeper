@@ -175,8 +175,8 @@ With adjacent Bookkeeper and Switchyard checkouts, run
 `bash ../ws-tools/integration/run.sh` from Bookkeeper on Linux with uv.
 The script builds disposable Python 3.13 environments and tests CLI, Qt,
 outbox delivery, reindexing, review and build lookup against the installed API.
-The memory integration workflow uses the Switchyard branch by default.
-For paired changes, pass the other commit as `peer_ref` on manual runs.
+Bookkeeper CI runs the memory API and stdio tests independently. Switchyard CI
+runs the combined suite and accepts a Bookkeeper branch or commit as `peer_ref`.
 
 ### Session evidence and local dreaming
 
