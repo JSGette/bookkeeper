@@ -39,6 +39,10 @@ class Query(Input):
     op: Literal["memory_info", "memory_list", "memory_pending", "memory_dream"]
 
 
+class Warmup(Input):
+    op: Literal["semantic_warmup"]
+
+
 class Search(Input):
     op: Literal["memory_search"]
     query: str = Field(default="", max_length=256)
@@ -92,7 +96,15 @@ class Request(Input):
     version: Literal[1]
     request_id: str = Field(pattern="^[a-f0-9]{32}$")
     command: Annotated[
-        Query | Evidence | Preview | Decision | Session | Dream | Search | Retract,
+        Query
+        | Evidence
+        | Preview
+        | Decision
+        | Session
+        | Dream
+        | Search
+        | Retract
+        | Warmup,
         Field(discriminator="op"),
     ]
 
@@ -322,21 +334,21 @@ class MemoryService:
             )
         return result
 
+    def semantic_candidates(self):
+        with db.transaction(self.conn):
+            now = datetime.now(UTC)
+            return [
+                note
+                for note in db.iter_active_memories(self.conn, self.scope)
+                if eligible(note, now) and len(serialize(note)) <= MAX_FRAME // 32
+            ]
+
     def semantic_search(self, cmd):
         query = cmd.query.strip()
         if not query:
             raise Conflict("SearchQueryRequired")
 
-        def candidates():
-            with db.transaction(self.conn):
-                now = datetime.now(UTC)
-                return [
-                    note
-                    for note in db.iter_active_memories(self.conn, self.scope)
-                    if eligible(note, now) and len(serialize(note)) <= MAX_FRAME // 32
-                ]
-
-        notes = candidates()
+        notes = self.semantic_candidates()
         try:
             profile, scores = semantic.rank(
                 self.conn, self.scope, query, notes, cache=self.encoders
@@ -348,7 +360,7 @@ class MemoryService:
         # while encoding. Only return revisions that are still eligible.
         ranked = [
             dict(n, score=scores[n["revision_id"]])
-            for n in candidates()
+            for n in self.semantic_candidates()
             if n["revision_id"] in scores
         ]
         semantic.diversify(ranked, query)
@@ -791,6 +803,14 @@ class MemoryService:
         cmd = request.command
         if self.conn.in_transaction:
             raise Conflict("ConnectionInUse")
+        if isinstance(cmd, Warmup):
+            if self.encoders is None:
+                raise Conflict("InvalidSearch")
+            try:
+                semantic.warmup(self.encoders)
+            except semantic.Unavailable:
+                raise Conflict("EmbeddingUnavailable") from None
+            return {"scope": self.scope, "ready": True}
         if isinstance(cmd, Search):
             if cmd.revision_id and (cmd.query or cmd.cursor or cmd.semantic):
                 raise Conflict("InvalidSearch")
@@ -829,6 +849,7 @@ class MemoryService:
                         "revision_lookup_v1",
                         "semantic_search_v1",
                         "semantic_worker_v1",
+                        "semantic_warmup_v1",
                         "semantic_rank_v1",
                         "memory_retract",
                         "evidence_review_v1",
@@ -876,7 +897,8 @@ def respond(args, request, encoders):
     response = {"version": 1, "request_id": request.request_id}
     try:
         if encoders is not None and not (
-            isinstance(request.command, Search) and request.command.semantic
+            isinstance(request.command, Warmup)
+            or (isinstance(request.command, Search) and request.command.semantic)
         ):
             raise Conflict("InvalidSearch")
         if not args.db.is_absolute() or not args.db.is_file():

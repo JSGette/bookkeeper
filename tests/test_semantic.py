@@ -286,3 +286,62 @@ def test_diverse_search_rewards_literal_and_fuzzy_matches():
     assert [n["score"] for n in notes] == [0.4, 0.4, 0.44]
     assert notes[0]["content"] == "Regional archives"
     assert notes[0]["rank_score"] > notes[1]["rank_score"]
+
+
+def test_warmup_is_private_and_never_indexes_notes(
+    profile, tmp_path, encoder, monkeypatch
+):
+    from agents_rag.api.v1 import Request, Warmup
+
+    api, evidence = profile
+    _save(api.conn, evidence, content="SQLite")
+    api.conn.commit()
+    cmd = Request(version=1, request_id="f" * 32, command=Warmup(op="semantic_warmup"))
+    with pytest.raises(Conflict, match="InvalidSearch"):
+        api.execute(cmd)
+    cache = semantic.EncoderCache()
+    worker = MemoryService(api.conn, "docs", encoders=cache)
+    monkeypatch.setenv("SWITCHYARD_EMBEDDING_MODEL", str(tmp_path))
+    with pytest.raises(Conflict, match="EmbeddingUnavailable"):
+        worker.execute(cmd)
+    (tmp_path / "modules.json").write_text("[]")
+    loads = []
+    monkeypatch.setattr(encoder, "__init__", lambda self: loads.append(self))
+    assert worker.execute(cmd) == {"scope": "docs", "ready": True}
+    assert encoder.calls == ["warmup"]
+    assert not api.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='bk_memory_vectors_v1'"
+    ).fetchone()
+    assert search(worker)["notes"][0]["content"] == "SQLite"
+    assert len(loads) == 1
+    assert encoder.calls == ["warmup", "storage", "SQLite"]
+
+
+def test_profile_quality_is_read_only_scoped_and_redacted(
+    profile, tmp_path, encoder, monkeypatch
+):
+    import json
+
+    from tests.benchmark_semantic_quality import evaluate, profile_cases
+
+    api, evidence = profile
+    saved = _save(api.conn, evidence, content="SQLite")
+    _save(api.conn, evidence, content="expired", valid_to="2000-01-01")
+    _save(
+        api.conn, _evidence(api.conn, scope="other"), scope="other", content="private"
+    )
+    api.conn.commit()
+    monkeypatch.setattr(semantic, "model_stamp", list)
+    cases = tmp_path / "labels.jsonl"
+    cases.write_text(
+        json.dumps({"query": "storage", "revision_id": saved["revision_id"]})
+    )
+    path = tmp_path / "test.db"
+    report = evaluate(*profile_cases(path, "docs", cases))
+    assert report == {"notes": 1, "queries": [{"line": 1, "cosine": 1, "hybrid": 1}]}
+    assert encoder.calls == ["storage", "SQLite"]
+    assert not api.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='bk_memory_vectors_v1'"
+    ).fetchone()
+    with pytest.raises(ValueError, match="ineligible target on line 1"):
+        profile_cases(path, "other", cases)

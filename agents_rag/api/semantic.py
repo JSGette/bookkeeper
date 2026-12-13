@@ -164,6 +164,15 @@ def embed(encoder, texts):
     return np.split(vectors / norms, ends[:-1])
 
 
+def warmup(cache):
+    """Initialize the local tokenizer and inference runtime without accessing notes."""
+    with redirect_stdout(sys.stderr):
+        try:
+            embed(cache.get(), ["warmup"])
+        except Exception as exc:
+            raise Unavailable from exc
+
+
 def cached(blob, dim):
     if not isinstance(blob, bytes) or not blob or len(blob) % (4 * dim):
         return None
