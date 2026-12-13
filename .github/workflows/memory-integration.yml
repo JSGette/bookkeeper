@@ -1,0 +1,28 @@
+name: Bookkeeper memory API
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  memory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - name: Install API and test dependencies without downloading models
+        run: |
+          uv venv --python 3.12
+          uv pip install pytest fastmcp rank-bm25 numpy pyyaml httpx tiktoken hnswlib
+          uv pip install --no-deps .
+      - name: Check memory, stdio transport, evidence review and semantic ranking
+        run: .venv/bin/python -m pytest -q tests/test_memory.py tests/test_memory_api.py tests/test_semantic.py tests/test_dreaming.py

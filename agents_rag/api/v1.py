@@ -11,13 +11,14 @@ import struct
 import sys
 import traceback
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import db
-from . import dreaming
+from . import dreaming, semantic
 
 MAX_FRAME = 1 << 20
 Digest = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
@@ -38,7 +39,23 @@ class Query(Input):
     op: Literal["memory_info", "memory_list", "memory_pending", "memory_dream"]
 
 
+class Search(Input):
+    op: Literal["memory_search"]
+    query: str = Field(default="", max_length=256)
+    revision_id: Digest | None = None
+    cursor: Digest | None = None
+    eligible_only: bool = False
+    semantic: bool = False
+
+
+class Retract(Input):
+    op: Literal["memory_retract"]
+    memory_id: str = Field(min_length=1, max_length=128)
+    expected_revision: Digest
+
+
 class Evidence(Input):
+    preview: Digest | None = None
     op: Literal["memory_evidence"]
     id: Digest
     offset: int = Field(default=0, ge=0, le=2**31 - 1)
@@ -75,7 +92,8 @@ class Request(Input):
     version: Literal[1]
     request_id: str = Field(pattern="^[a-f0-9]{32}$")
     command: Annotated[
-        Query | Evidence | Preview | Decision | Session | Dream, Field(discriminator="op")
+        Query | Evidence | Preview | Decision | Session | Dream | Search | Retract,
+        Field(discriminator="op"),
     ]
 
 
@@ -127,6 +145,28 @@ SESSIONS = """CREATE TABLE IF NOT EXISTS bk_sessions_v1 (
     evidence TEXT NOT NULL, processed TEXT,
     PRIMARY KEY(scope,request_id)
 )"""
+
+
+READS = """CREATE TABLE IF NOT EXISTS bk_evidence_reads_v1 (
+    scope TEXT NOT NULL, digest TEXT NOT NULL, evidence TEXT NOT NULL,
+    next_offset INTEGER,
+    PRIMARY KEY(scope,digest,evidence)
+)"""
+
+
+def eligible(note, now):
+    def instant(value):
+        date = datetime.fromisoformat(value)
+        return date if date.tzinfo else date.replace(tzinfo=UTC)
+
+    return (
+        note["sources_current"]
+        and len(note["content"]) <= 2000
+        and not UNSAFE.search(note["content"])
+        and 1 <= len(note["evidence_ids"]) <= 8
+        and (not note["valid_from"] or instant(note["valid_from"]) <= now)
+        and (not note["valid_to"] or instant(note["valid_to"]) > now)
+    )
 
 
 class MemoryService:
@@ -279,6 +319,121 @@ class MemoryService:
             )
         return result
 
+    def semantic_search(self, cmd):
+        query = cmd.query.strip()
+        if not query:
+            raise Conflict("SearchQueryRequired")
+
+        def candidates():
+            with db.transaction(self.conn):
+                now = datetime.now(UTC)
+                return [
+                    note
+                    for note in db.iter_active_memories(self.conn, self.scope)
+                    if eligible(note, now) and len(serialize(note)) <= MAX_FRAME // 32
+                ]
+
+        notes = candidates()
+        try:
+            profile, scores = semantic.rank(self.conn, self.scope, query, notes)
+        except semantic.Unavailable:
+            raise Conflict("EmbeddingUnavailable") from None
+
+        # A note may have been edited, withdrawn or lost its current evidence
+        # while encoding. Only return revisions that are still eligible.
+        ranked = [
+            dict(n, score=scores[n["revision_id"]])
+            for n in candidates()
+            if n["revision_id"] in scores
+        ]
+        ranked.sort(key=lambda n: -n["score"])  # newest first on ties
+        identity = digest(
+            [self.scope, profile, query, [n["revision_id"] for n in ranked]]
+        )
+        start = 0
+        if cmd.cursor:
+            for i in range(20, len(ranked), 20):
+                if digest([identity, i]) == cmd.cursor:
+                    start = i
+                    break
+            else:
+                raise Conflict("InvalidCursor")
+        end = start + 20
+        return {
+            "scope": self.scope,
+            "notes": ranked[start:end],
+            "next_cursor": digest([identity, end]) if end < len(ranked) else None,
+            "semantic": True,
+        }
+
+    def search(self, cmd):
+        before = None
+        if cmd.cursor:
+            row = self.conn.execute(
+                """SELECT r.rowid FROM memory_revisions r JOIN memory_entries m
+                   ON m.id=r.memory_id WHERE m.scope=? AND r.id=?""",
+                (self.scope, cmd.cursor),
+            ).fetchone()
+            if not row:
+                raise Conflict("InvalidCursor")
+            before = row[0]
+        now = datetime.now(UTC)
+        query = cmd.query.strip().casefold()
+        notes = []
+        skipped = 0
+        cursor = None
+        for note in db.iter_memories(
+            self.conn,
+            self.scope,
+            active_only=cmd.eligible_only,
+            before=before,
+            revision=cmd.revision_id,
+        ):
+            # A pasted checksum can match literal content even if it is also a revision ID.
+            if query != note["revision_id"] and query not in note["content"].casefold():
+                continue
+            if cmd.eligible_only and not eligible(note, now):
+                continue
+            if len(serialize(note)) > MAX_FRAME // 32:
+                skipped += 1
+                continue
+            if len(notes) == 20:
+                cursor = notes[-1]["revision_id"]
+                break
+            notes.append(note)
+        return {"notes": notes, "next_cursor": cursor, "skipped": skipped}
+
+    def record_read(self, cmd, end):
+        # Record only a contiguous prefix. A lost response can be replayed
+        # without resetting progress or letting a caller skip straight to EOF.
+        row = self.conn.execute(
+            """SELECT body FROM bk_memory_previews_v1
+               WHERE scope=? AND digest=? AND decision IS NULL""",
+            (self.scope, cmd.preview),
+        ).fetchone()
+        if not row:
+            raise Conflict("UnknownProposal")
+        if not any(span["id"] == cmd.id for span in json.loads(row[0])["evidence"]):
+            raise Conflict("EvidenceUnavailable")
+        self.conn.execute(READS)
+        key = self.scope, cmd.preview, cmd.id
+        read = self.conn.execute(
+            """SELECT next_offset FROM bk_evidence_reads_v1
+               WHERE scope=? AND digest=? AND evidence=?""",
+            key,
+        ).fetchone()
+        if read and read[0] is None:
+            return  # Already read through EOF.
+        if cmd.offset > (read[0] if read else 0):
+            raise Conflict("EvidenceReviewRequired")
+        self.conn.execute(
+            """INSERT INTO bk_evidence_reads_v1 VALUES (?,?,?,?)
+               ON CONFLICT(scope,digest,evidence) DO UPDATE SET
+               next_offset=CASE WHEN excluded.next_offset IS NULL THEN NULL
+                                ELSE max(next_offset,excluded.next_offset) END""",
+            (*key, end),
+        )
+
     def evidence_page(self, cmd):
         row = self.conn.execute(
             """SELECT e.text,r.id FROM evidence_segments e
@@ -292,12 +447,15 @@ class MemoryService:
         # on TEXT would stop there). Even fully escaped pages fit one frame.
         text, revision = row
         end = cmd.offset + 16384
+        next_offset = end if end < len(text) else None
+        if cmd.preview:
+            self.record_read(cmd, next_offset)
         return {
             "id": cmd.id,
             "revision": revision,
             "offset": cmd.offset,
             "text": text[cmd.offset : end],
-            "next_offset": end if end < len(text) else None,
+            "next_offset": next_offset,
         }
 
     def evidence(self, ids):
@@ -361,7 +519,9 @@ class MemoryService:
         if (draft.memory_id is None) != (draft.expected_revision is None):
             raise Conflict("RevisionRequired")
         old = (
-            self.current(draft.memory_id, allow_conflicted=target == "active")
+            self.current(
+                draft.memory_id, allow_conflicted=target in ("active", "retracted")
+            )
             if draft.memory_id
             else None
         )
@@ -379,7 +539,7 @@ class MemoryService:
         spans = self.evidence(draft.evidence_ids)
         fresh = all(s["current"] for s in spans)
         requires_current = target != "conflicted"
-        if fresh != requires_current:
+        if target != "retracted" and fresh != requires_current:
             raise Conflict("EvidenceChanged")
         if target != "active" and (
             not old
@@ -414,12 +574,12 @@ class MemoryService:
             "verification": "unverified",
         }
 
-    def stage(self, body, request_id=None):
+    def stage(self, body, request_id=None, *, intent=None):
         # Leave space for eight pending previews in a single reply, even for
         # unusually large legacy revisions. Never commit an unreadable draft.
         if len(serialize(body)) > MAX_FRAME // 10:
             raise Conflict("PreviewTooLarge")
-        intent = digest(body["draft"])
+        intent = intent or digest(body["draft"])
         key = digest([body, request_id])
         self.conn.execute(
             """INSERT OR IGNORE INTO bk_memory_previews_v1
@@ -446,7 +606,29 @@ class MemoryService:
             if row[3]:
                 return {"receipt": json.loads(row[3])}
             return {"proposals": [{**json.loads(row[1]), "digest": row[2]}]}
-        return {"proposals": [self.stage(self.proposal(draft), request_id)]}
+        intent = digest(draft.model_dump(mode="json"))
+        body = (
+            self.retraction(draft)
+            if isinstance(draft, Retract)
+            else self.proposal(draft)
+        )
+        return {"proposals": [self.stage(body, request_id, intent=intent)]}
+
+    def retraction(self, cmd):
+        # Only the identity is supplied by the caller. Legacy MCP content need
+        # not pass new-draft rules, but the complete proposal must fit stage().
+        old = self.current(cmd.memory_id, allow_conflicted=True)
+        if old["revision_id"] != cmd.expected_revision:
+            raise Conflict("RevisionConflict")
+        return {
+            "scope": self.scope,
+            "draft": cmd.model_dump(mode="json"),
+            "before": old,
+            "evidence": self.evidence(dict.fromkeys(old["evidence_ids"])),
+            "status": "retracted",
+            "keeper": None,
+            "verification": "unverified",
+        }
 
     def plan(self):
         # Never infer new content. Preserve independent evidence and validity windows.
@@ -499,8 +681,13 @@ class MemoryService:
         return {"proposals": results, "skipped": skipped}
 
     def recheck(self, body, request_id, key):
-        draft = Preview.model_validate_json(json.dumps(body["draft"]))
-        refreshed = self.proposal(draft, body["status"], body["keeper"])
+        if body["draft"]["op"] == "memory_retract":
+            draft = Retract.model_validate(body["draft"])
+            refreshed = self.retraction(draft)
+        else:
+            # Also accept previously staged retractions with the old preview shape.
+            draft = Preview.model_validate_json(json.dumps(body["draft"]))
+            refreshed = self.proposal(draft, body["status"], body["keeper"])
         if "generation" in body:
             refreshed["generation"] = body["generation"]
         if refreshed != body or digest([refreshed, request_id]) != key:
@@ -542,22 +729,35 @@ class MemoryService:
             if row[2] != command.decision:
                 raise Conflict("IdempotencyConflict")
             return {"receipt": json.loads(row[3])}
+        self.conn.execute(READS)
         receipt = {"digest": command.digest, "decision": command.decision}
         if command.decision == "accept":
             body = json.loads(row[0])
             draft, refreshed = self.recheck(body, row[1], command.digest)
+            for span in refreshed["evidence"]:
+                if (
+                    span["truncated"]
+                    and not self.conn.execute(
+                        """SELECT 1 FROM bk_evidence_reads_v1 p
+                       WHERE p.scope=? AND p.digest=? AND p.evidence=?
+                         AND p.next_offset IS NULL""",
+                        (self.scope, command.digest, span["id"]),
+                    ).fetchone()
+                ):
+                    raise Conflict("EvidenceReviewRequired")
             if "generation" in body:
                 receipt["generation"] = {
                     k: v for k, v in body["generation"].items() if k != "quote"
                 }
             old = refreshed["before"] or {}
+            fields = old if refreshed["status"] == "retracted" else refreshed["draft"]
             receipt.update(
                 db.save_memory(
                     self.conn,
-                    kind=draft.kind,
+                    kind=fields["kind"],
                     scope=self.scope,
-                    content=draft.content,
-                    evidence_ids=list(draft.evidence_ids),
+                    content=fields["content"],
+                    evidence_ids=fields["evidence_ids"],
                     memory_id=draft.memory_id,
                     expected_revision=draft.expected_revision,
                     status=body["status"],
@@ -565,6 +765,10 @@ class MemoryService:
                     valid_to=old.get("valid_to"),
                 )
             )
+        self.conn.execute(
+            "DELETE FROM bk_evidence_reads_v1 WHERE scope=? AND digest=?",
+            (self.scope, command.digest),
+        )
         self.conn.execute(
             """UPDATE bk_memory_previews_v1 SET decision=?,receipt=?,body='{}'
             WHERE scope=? AND digest=?""",
@@ -576,6 +780,11 @@ class MemoryService:
         cmd = request.command
         if self.conn.in_transaction:
             raise Conflict("ConnectionInUse")
+        if isinstance(cmd, Search):
+            if cmd.revision_id and (cmd.query or cmd.cursor or cmd.semantic):
+                raise Conflict("InvalidSearch")
+            if cmd.semantic:
+                return self.semantic_search(cmd)
         if isinstance(cmd, Dream):
             return {"scope": self.scope, **self.dream()}
         with db._write_lock, self.conn:
@@ -584,15 +793,18 @@ class MemoryService:
                 "memory_preview",
                 "memory_dream",
                 "memory_decide",
-            )
+                "memory_retract",
+            ) or (isinstance(cmd, Evidence) and cmd.preview is not None)
             self.conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             if write:
                 self.conn.execute(PROPOSALS)
             if isinstance(cmd, Session):
                 self.sessions()
                 result = self.append(cmd, request.request_id)
-            elif isinstance(cmd, Preview):
+            elif isinstance(cmd, (Preview, Retract)):
                 result = self.preview(cmd, request.request_id)
+            elif isinstance(cmd, Search):
+                result = self.search(cmd)
             elif isinstance(cmd, Evidence):
                 result = self.evidence_page(cmd)
             elif isinstance(cmd, Decision):
@@ -602,6 +814,11 @@ class MemoryService:
             elif cmd.op == "memory_info":
                 result = {
                     "capabilities": [
+                        "memory_search",
+                        "revision_lookup_v1",
+                        "semantic_search_v1",
+                        "memory_retract",
+                        "evidence_review_v1",
                         "memory_v1",
                         "dream_preview_v1",
                         "memory_evidence_v1",
@@ -624,17 +841,21 @@ class MemoryService:
                         (self.scope,),
                     )
                 ]
-                page = db.list_memories(self.conn, self.scope, limit=20)
+                page = db.list_memories(self.conn, self.scope, limit=21)
                 notes = [
-                    item for item in page if len(serialize(item)) <= MAX_FRAME // 32
+                    item
+                    for item in page[:20]
+                    if len(serialize(item)) <= MAX_FRAME // 32
                 ]
                 result = {
                     "notes": notes,
                     "evidence": self.evidence(ids),
                     "dream_model": dreaming.selected(),
                 }
-                if len(notes) < len(page):
-                    result["skipped"] = len(page) - len(notes)
+                if len(page) > 20:
+                    result["next_cursor"] = page[19]["revision_id"]
+                if len(notes) < len(page[:20]):
+                    result["skipped"] = len(page[:20]) - len(notes)
             return {"scope": self.scope, **result}
 
 
