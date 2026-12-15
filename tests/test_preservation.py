@@ -547,3 +547,28 @@ def test_ingestion_a_b_a_is_a_new_accepted_event(tmp_db, transcript):
     # A late completion of the original A cannot replace the final accepted A.
     assert db.accept_ingestion(tmp_db, accepted[0], first_a) is False
     assert tmp_db.execute("SELECT job_id FROM ingestion_heads").fetchone() == (accepted[-1],)
+
+
+def test_enqueue_ingestion_deduplicates_indexed_at_and_coalesces_superseded(tmp_db):
+    base = {"source": "sessions", "path": "a.md", "transcript_path": "/t/a.jsonl", "text": "v1"}
+    first = db.enqueue_ingestion(tmp_db, [{**base, "indexed_at": "2026-01-01T00:00:00Z"}])
+    again = db.enqueue_ingestion(tmp_db, [{**base, "indexed_at": "2026-01-01T00:05:00Z"}])
+    assert again == first
+    assert db.count_pending_ingestion(tmp_db) == 1
+
+    newer = db.enqueue_ingestion(tmp_db, [{**base, "text": "v2", "indexed_at": "2026-01-01T00:10:00Z"}])
+    other = db.enqueue_ingestion(tmp_db, [{"source": "sessions", "path": "b.md", "transcript_path": "/t/b.jsonl", "text": "b1"}])
+    assert newer != first
+    assert db.count_pending_ingestion(tmp_db) == 3
+
+    job = db.get_pending_ingestion(tmp_db, newer)
+    assert job is not None
+    assert job["id"] == newer
+    assert job["chunks"][0]["text"] == "v2"
+    assert job["sequence"] == db.ingestion_sequence(tmp_db, newer)
+
+    active, latest = db.coalesce_pending_ingestion(tmp_db)
+    assert active == [newer, other]
+    assert db.get_pending_ingestion(tmp_db, first) is None
+    assert db.count_pending_ingestion(tmp_db) == 2
+    assert latest[db._ingestion_identity(base)] == job["sequence"]

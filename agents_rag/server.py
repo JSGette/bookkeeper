@@ -174,17 +174,47 @@ def create_app(config_override: dict | None = None) -> FastMCP:
 
     # Jobs are durable before the watcher returns; checkpoints move only with accepted evidence.
     index_q: queue.Queue[str | None] = queue.Queue()
+    _queue_lock = threading.Lock()
+    _latest_queued: dict[str, int] = {}
+
+    def _record_queued(chunks: list[dict], seq: int | None) -> None:
+        if seq is None:
+            return
+        with _queue_lock:
+            for chunk in chunks:
+                ident = db._ingestion_identity(chunk)
+                if seq > _latest_queued.get(ident, 0):
+                    _latest_queued[ident] = seq
+
+    def _is_superseded(job_id: str, seq: int, chunk: dict) -> bool:
+        ident = db._ingestion_identity(chunk)
+        with _queue_lock:
+            if _latest_queued.get(ident, 0) > seq:
+                return True
+        return db.is_ingestion_superseded(conn, job_id, chunk)
+
+    def _enqueue_pending_jobs() -> int:
+        active, latest = db.coalesce_pending_ingestion(conn)
+        with _queue_lock:
+            for ident, seq in latest.items():
+                if seq > _latest_queued.get(ident, 0):
+                    _latest_queued[ident] = seq
+        for pending_id in active:
+            index_q.put(pending_id)
+        return len(active)
 
     def _index_worker() -> None:
+        dirty = False
         while True:
             job_id = index_q.get()
             if job_id is None:
                 return
             try:
-                jobs = [j for j in db.pending_ingestion(conn) if j["id"] == job_id]
-                if not jobs:
+                job = db.get_pending_ingestion(conn, job_id)
+                if not job:
                     continue
-                batch = jobs[0]["chunks"]
+                batch = job["chunks"]
+                job_seq = job["sequence"]
                 # Last snapshot wins within one job, but distinct paths keep their order.
                 by_doc = {}
                 for chunk in batch:
@@ -192,6 +222,8 @@ def create_app(config_override: dict | None = None) -> FastMCP:
                 prepared = []
                 count, limit = embedding_token_budget()
                 for (src,path),original in by_doc.items():
+                    if _is_superseded(job_id, job_seq, original):
+                        continue
                     content = original.get("full_content",original.get("text",""))
                     pieces = _chunk_fixed_size(content,src,path,max_tokens=min(limit,512),
                                              count_tokens=count,embedding_max_tokens=limit)
@@ -207,10 +239,12 @@ def create_app(config_override: dict | None = None) -> FastMCP:
                     if pieces:
                         vectors = embed_texts([piece.embedding_text for piece in pieces])
                         prepared.append((src,path,original,content,chunk_metas,vectors))
-                with db.transaction(conn):
+                accepted = False
+                with db.transaction(conn, immediate=True):
                     for src,path,original,content,chunk_metas,vectors in prepared:
                         if not db.accept_ingestion(conn,job_id,original):
                             continue
+                        accepted = True
                         space = db.register_embedding_space(conn,embedding_profile(),vectors.shape[1])
                         doc_id = db.upsert_document(conn,src,path,original.get("doc_title",""),"",content,
                             summary=original.get("session_summary",original.get("description","")),
@@ -220,22 +254,34 @@ def create_app(config_override: dict | None = None) -> FastMCP:
                         if original.get("transcript_path") and original.get("transcript_state") is not None:
                             db.save_transcript_state(conn,original["transcript_path"],original["transcript_state"])
                     db.finish_ingestion(conn,job_id)
-                searcher._embedding_profile = embedding_profile()
-                searcher.reload()
+                if accepted:
+                    dirty = True
             except Exception as exc:
-                db.finish_ingestion(conn,job_id,error=str(exc))
+                try:
+                    db.finish_ingestion(conn,job_id,error=str(exc))
+                except Exception:
+                    log.exception("Failed to record error for ingestion job %s",job_id)
                 log.exception("Ingestion job %s retained for retry",job_id)
             finally:
+                # Defer full HNSW/BM25 reload until the queued burst drains.
+                if dirty and index_q.empty():
+                    try:
+                        searcher._embedding_profile = embedding_profile()
+                        searcher.reload()
+                        dirty = False
+                    except Exception:
+                        log.exception("Failed to reload searcher after ingestion batch")
                 index_q.task_done()
 
     def _flush_transcript_chunks(chunks: list[dict]) -> None:
         if chunks:
-            index_q.put(db.enqueue_ingestion(conn,chunks))
+            job_id = db.enqueue_ingestion(conn,chunks)
+            _record_queued(chunks, db.ingestion_sequence(conn, job_id))
+            index_q.put(job_id)
 
     index_thread = threading.Thread(target=_index_worker,daemon=True,name="index-queue")
     index_thread.start()
-    for pending in db.pending_ingestion(conn):
-        index_q.put(pending["id"])
+    _enqueue_pending_jobs()
 
     # Eager load: in HTTP transport mode multiple Cursor windows race the
     # lazy first-call `searcher.load()` and serialise on the SQLite mutex,
@@ -640,10 +686,7 @@ def create_app(config_override: dict | None = None) -> FastMCP:
     @mcp.tool
     def retry_ingestion() -> str:
         """Retry durable failed or pending transcript jobs without moving checkpoints early."""
-        pending = db.pending_ingestion(conn)
-        for job in pending:
-            index_q.put(job["id"])
-        return json.dumps({"queued":len(pending)})
+        return json.dumps({"queued": _enqueue_pending_jobs()})
 
     @mcp.tool
     def deprecate_doc(path: str, reason: str = "", undeprecate: bool = False,
@@ -695,7 +738,7 @@ def create_app(config_override: dict | None = None) -> FastMCP:
             "transcript_dirs": len(transcript_dirs),
             "schema_version": db.SCHEMA_VERSION,
             "database": db_path,
-            "pending_ingestion_jobs": len(db.pending_ingestion(conn)),
+            "pending_ingestion_jobs": db.count_pending_ingestion(conn),
         }
         with _reindex_lock:
             info["reindex_running"] = _reindex_status["running"]

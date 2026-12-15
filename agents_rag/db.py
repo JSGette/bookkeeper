@@ -22,18 +22,30 @@ SCHEMA_VERSION = 1
 
 
 @contextmanager
-def transaction(conn: sqlite3.Connection):
+def transaction(conn: sqlite3.Connection, *, immediate: bool = False):
     """Serialize a complete unit of work; nested writers never commit their caller."""
     with _write_lock:
-        name = "bk_" + uuid4().hex
-        conn.execute(f"SAVEPOINT {name}")
-        try:
-            yield conn
-            conn.execute(f"RELEASE SAVEPOINT {name}")
-        except BaseException:
-            conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
-            conn.execute(f"RELEASE SAVEPOINT {name}")
-            raise
+        if immediate and not conn.in_transaction:
+            # Acquire the write lock up front so SQLite honors busy_timeout instead of
+            # failing immediately on a WAL read-to-write upgrade.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        else:
+            name = "bk_" + uuid4().hex
+            conn.execute(f"SAVEPOINT {name}")
+            try:
+                yield conn
+                conn.execute(f"RELEASE SAVEPOINT {name}")
+            except BaseException:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                conn.execute(f"RELEASE SAVEPOINT {name}")
+                raise
 
 
 def _atomic(fn):
@@ -859,25 +871,92 @@ def get_evidence(conn, evidence_id: str) -> dict | None:
     return result
 
 
-@_atomic
 def enqueue_ingestion(conn, chunks: list[dict]) -> str:
     payload = json.dumps(chunks, ensure_ascii=False, sort_keys=True)
+    # Exclude volatile indexed_at so repeated watcher ticks for an unchanged snapshot deduplicate.
+    canonical = json.dumps(
+        [{k: v for k, v in chunk.items() if k != "indexed_at"} for chunk in chunks],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
     # Same pending snapshot is idempotent, but A -> B -> A is a new event.
-    heads = []
-    for chunk in chunks:
-        row = conn.execute("SELECT job_id FROM ingestion_heads WHERE identity=?",
-                           (_ingestion_identity(chunk),)).fetchone()
-        heads.append(row[0] if row else None)
-    identity = _digest([payload,heads])
-    conn.execute("INSERT OR IGNORE INTO ingestion_jobs(id,payload_json,created_at) VALUES (?,?,?)",
-                 (identity,payload,_now()))
-    return identity
+    with transaction(conn, immediate=True):
+        heads = []
+        for chunk in chunks:
+            row = conn.execute("SELECT job_id FROM ingestion_heads WHERE identity=?",
+                               (_ingestion_identity(chunk),)).fetchone()
+            heads.append(row[0] if row else None)
+        identity = _digest([canonical,heads])
+        conn.execute("INSERT OR IGNORE INTO ingestion_jobs(id,payload_json,created_at) VALUES (?,?,?)",
+                     (identity,payload,_now()))
+        return identity
 
 
 def pending_ingestion(conn) -> list[dict]:
     with _write_lock:
         rows = conn.execute("SELECT id,payload_json FROM ingestion_jobs WHERE status!='done' ORDER BY rowid").fetchall()
     return [{"id": r[0], "chunks": json.loads(r[1])} for r in rows]
+
+
+def get_pending_ingestion(conn, job_id: str) -> dict | None:
+    with _write_lock:
+        row = conn.execute(
+            "SELECT id,payload_json,rowid FROM ingestion_jobs WHERE id=? AND status!='done'",
+            (job_id,),
+        ).fetchone()
+    return {"id": row[0], "chunks": json.loads(row[1]), "sequence": row[2]} if row else None
+
+
+def count_pending_ingestion(conn) -> int:
+    with _write_lock:
+        return conn.execute("SELECT COUNT(*) FROM ingestion_jobs WHERE status!='done'").fetchone()[0]
+
+
+def ingestion_sequence(conn, job_id: str) -> int | None:
+    with _write_lock:
+        row = conn.execute("SELECT rowid FROM ingestion_jobs WHERE id=?", (job_id,)).fetchone()
+    return row[0] if row else None
+
+
+def is_ingestion_superseded(conn, job_id: str, chunk: dict) -> bool:
+    identity = _ingestion_identity(chunk)
+    with _write_lock:
+        seq = conn.execute("SELECT rowid FROM ingestion_jobs WHERE id=?", (job_id,)).fetchone()
+        if not seq:
+            return True
+        head = conn.execute("SELECT sequence FROM ingestion_heads WHERE identity=?", (identity,)).fetchone()
+    return bool(head and head[0] >= seq[0])
+
+
+def coalesce_pending_ingestion(conn) -> tuple[list[str], dict[str, int]]:
+    """Mark superseded pending jobs done and return active job IDs plus latest sequence per identity."""
+    with transaction(conn, immediate=True):
+        heads = dict(conn.execute("SELECT identity,sequence FROM ingestion_heads").fetchall())
+        jobs: list[tuple[str, int, set[str]]] = []
+        latest: dict[str, int] = {}
+        for job_id, seq, payload in conn.execute(
+            "SELECT id,rowid,payload_json FROM ingestion_jobs WHERE status!='done' ORDER BY rowid"
+        ):
+            identities = {_ingestion_identity(chunk) for chunk in json.loads(payload)}
+            jobs.append((job_id, seq, identities))
+            for ident in identities:
+                latest[ident] = seq
+        active: list[str] = []
+        superseded: list[tuple[str]] = []
+        for job_id, seq, identities in jobs:
+            if identities and all(
+                latest.get(ident, 0) > seq or heads.get(ident, 0) >= seq
+                for ident in identities
+            ):
+                superseded.append((job_id,))
+            else:
+                active.append(job_id)
+        if superseded:
+            conn.executemany(
+                "UPDATE ingestion_jobs SET status='done',error=NULL WHERE id=?",
+                superseded,
+            )
+        return active, latest
 
 
 def _ingestion_identity(chunk):
