@@ -174,31 +174,9 @@ def create_app(config_override: dict | None = None) -> FastMCP:
 
     # Jobs are durable before the watcher returns; checkpoints move only with accepted evidence.
     index_q: queue.Queue[str | None] = queue.Queue()
-    _queue_lock = threading.Lock()
-    _latest_queued: dict[str, int] = {}
-
-    def _record_queued(chunks: list[dict], seq: int | None) -> None:
-        if seq is None:
-            return
-        with _queue_lock:
-            for chunk in chunks:
-                ident = db._ingestion_identity(chunk)
-                if seq > _latest_queued.get(ident, 0):
-                    _latest_queued[ident] = seq
-
-    def _is_superseded(job_id: str, seq: int, chunk: dict) -> bool:
-        ident = db._ingestion_identity(chunk)
-        with _queue_lock:
-            if _latest_queued.get(ident, 0) > seq:
-                return True
-        return db.is_ingestion_superseded(conn, job_id, chunk)
 
     def _enqueue_pending_jobs() -> int:
-        active, latest = db.coalesce_pending_ingestion(conn)
-        with _queue_lock:
-            for ident, seq in latest.items():
-                if seq > _latest_queued.get(ident, 0):
-                    _latest_queued[ident] = seq
+        active = db.coalesce_pending_ingestion(conn)
         for pending_id in active:
             index_q.put(pending_id)
         return len(active)
@@ -214,7 +192,6 @@ def create_app(config_override: dict | None = None) -> FastMCP:
                 if not job:
                     continue
                 batch = job["chunks"]
-                job_seq = job["sequence"]
                 # Last snapshot wins within one job, but distinct paths keep their order.
                 by_doc = {}
                 for chunk in batch:
@@ -222,7 +199,7 @@ def create_app(config_override: dict | None = None) -> FastMCP:
                 prepared = []
                 count, limit = embedding_token_budget()
                 for (src,path),original in by_doc.items():
-                    if _is_superseded(job_id, job_seq, original):
+                    if db.is_ingestion_superseded(conn, job_id, original):
                         continue
                     content = original.get("full_content",original.get("text",""))
                     pieces = _chunk_fixed_size(content,src,path,max_tokens=min(limit,512),
@@ -275,9 +252,7 @@ def create_app(config_override: dict | None = None) -> FastMCP:
 
     def _flush_transcript_chunks(chunks: list[dict]) -> None:
         if chunks:
-            job_id = db.enqueue_ingestion(conn,chunks)
-            _record_queued(chunks, db.ingestion_sequence(conn, job_id))
-            index_q.put(job_id)
+            index_q.put(db.enqueue_ingestion(conn,chunks))
 
     index_thread = threading.Thread(target=_index_worker,daemon=True,name="index-queue")
     index_thread.start()

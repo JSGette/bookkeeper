@@ -948,6 +948,7 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
 
     embed_calls: list[list[str]] = []
     reload_count = 0
+    reload_done = threading.Event()
     block_entered = threading.Event()
     release_block = threading.Event()
     block_marker = "BLOCK_WORKER_SNAPSHOT"
@@ -963,8 +964,11 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
 
     def tracking_reload(self):
         nonlocal reload_count
-        reload_count += 1
-        return real_reload(self)
+        try:
+            return real_reload(self)
+        finally:
+            reload_count += 1
+            reload_done.set()
 
     def forbid_full_scan(_conn):
         raise AssertionError("full pending_ingestion scan must not be used in worker/startup/status/retry")
@@ -980,6 +984,7 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
     conn = db.init_db(str(db_path))
     try:
         # Startup coalesces the 3 seeded snapshots into 1 embed + 1 reload.
+        assert reload_done.wait(timeout=5.0)
         _wait_until(lambda: json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 0)
         assert len(embed_calls) == 1
         assert any("STARTUP_LATEST_3" in t for t in embed_calls[0])
@@ -989,6 +994,7 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
         # Queue two snapshots for t2 while the worker is blocked processing t1.
         embed_calls.clear()
         reload_count = 0
+        reload_done.clear()
         t1.write_text(_fmt(block_marker), encoding="utf-8")
         t2.write_text(_fmt("T2_SUPERSEDED_LIVE"), encoding="utf-8")
         _call(mcp, "distill_transcripts")
@@ -998,17 +1004,91 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
         _call(mcp, "distill_transcripts")
         release_block.set()
 
+        assert reload_done.wait(timeout=5.0)
         _wait_until(lambda: json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 0)
         # Worker embeds t1 (blocked) + T2_LATEST_LIVE, skipping T2_SUPERSEDED_LIVE,
         # and reloads the index once when the queued burst drains.
         all_embedded = "\n".join(text for call in embed_calls for text in call)
         assert "T2_LATEST_LIVE" in all_embedded
         assert "T2_SUPERSEDED_LIVE" not in all_embedded
-        _wait_until(lambda: reload_count >= 1)
         assert reload_count == 1
         assert json.loads(_call(mcp, "retry_ingestion"))["queued"] == 0
     finally:
         release_block.set()
+        conn.close()
+
+
+def test_superseded_in_flight_job_cannot_publish_document_or_checkpoint(tmp_path, sample_transcript, monkeypatch):
+    import threading
+    from agents_rag import db, searcher, server
+
+    transcript = next(sample_transcript.glob("*.txt"))
+    a_entered = threading.Event()
+    release_a = threading.Event()
+    b_failed = threading.Event()
+    block_b = {"fail": True}
+    reload_count = 0
+    reload_done = threading.Event()
+
+    def gated_embed(texts):
+        joined = "\n".join(texts)
+        if "SUPERSEDING_B_MARKER" in joined:
+            if block_b["fail"]:
+                b_failed.set()
+                raise RuntimeError("B temporarily blocked")
+            return _fake_embed(texts)
+        a_entered.set()
+        assert release_a.wait(timeout=5.0)
+        return _fake_embed(texts)
+
+    real_reload = searcher.Searcher.reload
+
+    def tracking_reload(self):
+        nonlocal reload_count
+        try:
+            return real_reload(self)
+        finally:
+            reload_count += 1
+            reload_done.set()
+
+    monkeypatch.setattr(server, "embed_texts", gated_embed)
+    monkeypatch.setattr(searcher.Searcher, "reload", tracking_reload)
+
+    mcp = _build_app(tmp_path, {"sessions": {
+        "transcript_dirs": [str(sample_transcript)], "output_dir": str(tmp_path / "sessions"),
+        "watch_interval_minutes": 0,
+    }})
+    conn = db.init_db(str(tmp_path / "cache" / "bookkeeper.db"))
+    try:
+        # Pause job A inside embed_texts.
+        _call(mcp, "distill_transcripts")
+        assert a_entered.wait(timeout=5.0)
+
+        # Enqueue B and coalesce A to done while A is still in flight.
+        with transcript.open("a", encoding="utf-8") as stream:
+            stream.write("\nSUPERSEDING_B_MARKER\n")
+        latest_content = transcript.read_bytes().decode("utf-8")
+        _call(mcp, "distill_transcripts")
+        _call(mcp, "retry_ingestion")
+
+        # Release A while B fails; wait for both queued B attempts (distill + retry) to drain.
+        release_a.set()
+        assert b_failed.wait(timeout=5.0)
+        _wait_until(lambda: conn.execute("SELECT attempts FROM ingestion_jobs WHERE status='failed'").fetchone() == (2,))
+        assert conn.execute("SELECT COUNT(*) FROM documents WHERE source='sessions'").fetchone()[0] == 0
+        assert db.load_transcript_state(conn, str(transcript)) == {}
+        assert reload_count == 0
+
+        # Once B retries and succeeds, only B's content and checkpoint are published.
+        block_b["fail"] = False
+        assert json.loads(_call(mcp, "retry_ingestion"))["queued"] == 1
+        assert reload_done.wait(timeout=5.0)
+        _wait_until(lambda: json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 0)
+        assert conn.execute("SELECT content FROM documents WHERE source='sessions'").fetchone()[0] == latest_content
+        assert db.load_transcript_state(conn, str(transcript))["byte_offset"] == len(transcript.read_bytes())
+        assert reload_count == 1
+    finally:
+        release_a.set()
         conn.close()
 
 

@@ -565,10 +565,52 @@ def test_enqueue_ingestion_deduplicates_indexed_at_and_coalesces_superseded(tmp_
     assert job is not None
     assert job["id"] == newer
     assert job["chunks"][0]["text"] == "v2"
-    assert job["sequence"] == db.ingestion_sequence(tmp_db, newer)
 
-    active, latest = db.coalesce_pending_ingestion(tmp_db)
+    active = db.coalesce_pending_ingestion(tmp_db)
     assert active == [newer, other]
     assert db.get_pending_ingestion(tmp_db, first) is None
     assert db.count_pending_ingestion(tmp_db) == 2
-    assert latest[db._ingestion_identity(base)] == job["sequence"]
+
+
+def test_pending_ingestion_a_b_a_creates_new_job_and_does_not_get_stuck(tmp_db):
+    base = {"source": "sessions", "path": "a.md", "transcript_path": "/t/a.jsonl"}
+    chunk_a = {**base, "text": "A"}
+    chunk_b = {**base, "text": "B"}
+
+    # Pending A -> B -> A with no accept in between must mint a fresh job for final A.
+    job_a1 = db.enqueue_ingestion(tmp_db, [chunk_a])
+    job_b = db.enqueue_ingestion(tmp_db, [chunk_b])
+    job_a2 = db.enqueue_ingestion(tmp_db, [chunk_a])
+    assert len({job_a1, job_b, job_a2}) == 3
+    assert db.enqueue_ingestion(tmp_db, [{**chunk_a, "indexed_at": "2026-01-01T00:05:00Z"}]) == job_a2
+
+    db.finish_ingestion(tmp_db, job_b, error="transient failure")
+    assert db.coalesce_pending_ingestion(tmp_db) == [job_a2]
+    assert db.is_ingestion_superseded(tmp_db, job_a1, chunk_a) is True
+    assert db.is_ingestion_superseded(tmp_db, job_b, chunk_b) is True
+    assert db.is_ingestion_superseded(tmp_db, job_a2, chunk_a) is False
+    with db.transaction(tmp_db, immediate=True):
+        assert db.accept_ingestion(tmp_db, job_a1, chunk_a) is False
+        assert db.accept_ingestion(tmp_db, job_b, chunk_b) is False
+        assert db.accept_ingestion(tmp_db, job_a2, chunk_a) is True
+        db.finish_ingestion(tmp_db, job_a2)
+    assert tmp_db.execute("SELECT job_id FROM ingestion_heads").fetchone() == (job_a2,)
+
+    # Even after coalescing marks A1 done and B fails, rescanning A still creates a live job.
+    chunk_c = {**base, "text": "C"}
+    chunk_d = {**base, "text": "D"}
+    job_c1 = db.enqueue_ingestion(tmp_db, [chunk_c])
+    job_d = db.enqueue_ingestion(tmp_db, [chunk_d])
+    assert db.coalesce_pending_ingestion(tmp_db) == [job_d]
+    assert db.get_pending_ingestion(tmp_db, job_c1) is None
+    db.finish_ingestion(tmp_db, job_d, error="failed D")
+
+    job_c2 = db.enqueue_ingestion(tmp_db, [chunk_c])
+    assert job_c2 != job_c1
+    assert db.get_pending_ingestion(tmp_db, job_c2) is not None
+    assert db.coalesce_pending_ingestion(tmp_db) == [job_c2]
+    with db.transaction(tmp_db, immediate=True):
+        assert db.accept_ingestion(tmp_db, job_c2, chunk_c) is True
+        db.finish_ingestion(tmp_db, job_c2)
+    assert db.count_pending_ingestion(tmp_db) == 0
+    assert tmp_db.execute("SELECT job_id FROM ingestion_heads").fetchone() == (job_c2,)
