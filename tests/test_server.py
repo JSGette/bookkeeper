@@ -951,6 +951,8 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
     reload_done = threading.Event()
     block_entered = threading.Event()
     release_block = threading.Event()
+    t2_latest_entered = threading.Event()
+    release_t2_latest = threading.Event()
     block_marker = "BLOCK_WORKER_SNAPSHOT"
 
     def tracking_embed(texts):
@@ -958,6 +960,9 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
         if any(block_marker in text for text in texts):
             block_entered.set()
             assert release_block.wait(timeout=5.0)
+        if any("T2_LATEST_LIVE" in text for text in texts):
+            t2_latest_entered.set()
+            assert release_t2_latest.wait(timeout=5.0)
         return _fake_embed(texts)
 
     real_reload = searcher.Searcher.reload
@@ -1004,6 +1009,17 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
         _call(mcp, "distill_transcripts")
         release_block.set()
 
+        # Wait until t1 finished and T2_LATEST_LIVE is paused in embed_texts;
+        # no reload may happen while the burst still has queued work.
+        assert t2_latest_entered.wait(timeout=5.0)
+        assert conn.execute(
+            "SELECT 1 FROM documents WHERE source='sessions' AND content LIKE ?",
+            (f"%{block_marker}%",),
+        ).fetchone() is not None
+        assert reload_count == 0
+        assert not reload_done.is_set()
+
+        release_t2_latest.set()
         assert reload_done.wait(timeout=5.0)
         _wait_until(lambda: json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 0)
         # Worker embeds t1 (blocked) + T2_LATEST_LIVE, skipping T2_SUPERSEDED_LIVE,
@@ -1015,6 +1031,7 @@ def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(t
         assert json.loads(_call(mcp, "retry_ingestion"))["queued"] == 0
     finally:
         release_block.set()
+        release_t2_latest.set()
         conn.close()
 
 

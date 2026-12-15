@@ -614,3 +614,79 @@ def test_pending_ingestion_a_b_a_creates_new_job_and_does_not_get_stuck(tmp_db):
         db.finish_ingestion(tmp_db, job_c2)
     assert db.count_pending_ingestion(tmp_db) == 0
     assert tmp_db.execute("SELECT job_id FROM ingestion_heads").fetchone() == (job_c2,)
+
+
+def test_init_db_backfills_ingestion_latest_on_existing_v1_database(tmp_path):
+    db_path = tmp_path / "existing-v1.db"
+    conn = db.init_db(str(db_path))
+    a_base = {"source": "sessions", "path": "a.md", "transcript_path": "/t/a.jsonl"}
+    b_base = {"source": "sessions", "path": "b.md", "transcript_path": "/t/b.jsonl"}
+    c_base = {"source": "sessions", "path": "c.md", "transcript_path": "/t/c.jsonl"}
+
+    chunk_a_done = {**a_base, "text": "A0"}
+    chunk_a1 = {**a_base, "text": "A1"}
+    chunk_a2 = {**a_base, "text": "A2"}
+    chunk_b_done = {**b_base, "text": "B0"}
+    chunk_b_failed = {**b_base, "text": "B1"}
+    chunk_c_done = {**c_base, "text": "C0"}
+
+    # Seed accepted heads, checkpoints, pending snapshots, and a failed snapshot.
+    job_a_done = db.enqueue_ingestion(conn, [chunk_a_done])
+    job_b_done = db.enqueue_ingestion(conn, [chunk_b_done])
+    job_c_done = db.enqueue_ingestion(conn, [chunk_c_done])
+    with db.transaction(conn, immediate=True):
+        for job_id, chunk, offset in (
+            (job_a_done, chunk_a_done, 100),
+            (job_b_done, chunk_b_done, 50),
+            (job_c_done, chunk_c_done, 75),
+        ):
+            assert db.accept_ingestion(conn, job_id, chunk) is True
+            db.save_transcript_state(conn, chunk["transcript_path"], {"byte_offset": offset})
+            db.finish_ingestion(conn, job_id)
+
+    job_a1 = db.enqueue_ingestion(conn, [chunk_a1])
+    job_a2 = db.enqueue_ingestion(conn, [chunk_a2])
+    job_b_failed = db.enqueue_ingestion(conn, [chunk_b_failed])
+    db.finish_ingestion(conn, job_b_failed, error="transient lock")
+
+    expected_a2_seq = conn.execute("SELECT rowid FROM ingestion_jobs WHERE id=?", (job_a2,)).fetchone()[0]
+    expected_b_seq = conn.execute("SELECT rowid FROM ingestion_jobs WHERE id=?", (job_b_failed,)).fetchone()[0]
+
+    # Simulate an existing v1 database created before ingestion_latest existed.
+    conn.execute("DROP TABLE ingestion_latest")
+    conn.commit()
+    conn.close()
+
+    upgraded = db.init_db(str(db_path))
+    try:
+        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+
+        latest_rows = dict(
+            upgraded.execute("SELECT identity, job_id FROM ingestion_latest").fetchall()
+        )
+        latest_seqs = dict(
+            upgraded.execute("SELECT identity, sequence FROM ingestion_latest").fetchall()
+        )
+        ident_a = db._ingestion_identity(a_base)
+        ident_b = db._ingestion_identity(b_base)
+        ident_c = db._ingestion_identity(c_base)
+
+        assert latest_rows == {ident_a: job_a2, ident_b: job_b_failed}
+        assert latest_seqs == {ident_a: expected_a2_seq, ident_b: expected_b_seq}
+        assert ident_c not in latest_rows
+
+        heads = dict(upgraded.execute("SELECT identity, job_id FROM ingestion_heads").fetchall())
+        assert heads == {ident_a: job_a_done, ident_b: job_b_done, ident_c: job_c_done}
+        assert db.load_transcript_state(upgraded, "/t/a.jsonl") == {"byte_offset": 100}
+        assert db.load_transcript_state(upgraded, "/t/b.jsonl") == {"byte_offset": 50}
+        assert db.load_transcript_state(upgraded, "/t/c.jsonl") == {"byte_offset": 75}
+
+        # Backfilled ordering immediately suppresses superseded A1 and deduplicates A2.
+        assert db.is_ingestion_superseded(upgraded, job_a1, chunk_a1) is True
+        assert db.is_ingestion_superseded(upgraded, job_a2, chunk_a2) is False
+        assert db.is_ingestion_superseded(upgraded, job_b_failed, chunk_b_failed) is False
+        assert db.enqueue_ingestion(upgraded, [chunk_a2]) == job_a2
+        job_a1_again = db.enqueue_ingestion(upgraded, [chunk_a1])
+        assert job_a1_again not in {job_a1, job_a2}
+    finally:
+        upgraded.close()
