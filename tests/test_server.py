@@ -864,6 +864,251 @@ def test_retry_older_failed_snapshot_cannot_overwrite_newer_accepted_transcript(
         conn.close()
 
 
+def test_index_worker_survives_sqlite_lock_in_accept_and_finish_ingestion(tmp_path, sample_transcript, monkeypatch):
+    import sqlite3
+    import threading
+    from agents_rag import db
+
+    mcp = _build_app(tmp_path, {"sessions": {
+        "transcript_dirs": [str(sample_transcript)], "output_dir": str(tmp_path / "sessions"),
+        "watch_interval_minutes": 0,
+    }})
+    transcript = next(sample_transcript.glob("*.txt"))
+    conn = db.init_db(str(tmp_path / "cache" / "bookkeeper.db"))
+    real_accept = db.accept_ingestion
+    real_finish = db.finish_ingestion
+    lock_hits = {"accept": 0, "finish": 0}
+
+    def flaky_accept(c, job_id, chunk):
+        if lock_hits["accept"] == 0:
+            lock_hits["accept"] += 1
+            raise sqlite3.OperationalError("database is locked")
+        return real_accept(c, job_id, chunk)
+
+    def flaky_finish(c, job_id, error=None):
+        if error and lock_hits["finish"] == 0:
+            lock_hits["finish"] += 1
+            raise sqlite3.OperationalError("database is locked")
+        return real_finish(c, job_id, error=error)
+
+    monkeypatch.setattr(db, "accept_ingestion", flaky_accept)
+    monkeypatch.setattr(db, "finish_ingestion", flaky_finish)
+    try:
+        _call(mcp, "distill_transcripts")
+        _wait_until(lambda: lock_hits["accept"] == 1 and lock_hits["finish"] == 1)
+        assert any(t.name == "index-queue" and t.is_alive() for t in threading.enumerate())
+        assert json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 1
+
+        with transcript.open("a", encoding="utf-8") as stream:
+            stream.write("\nRECOVERED_AFTER_SQLITE_LOCK\n")
+        latest_content = transcript.read_bytes().decode("utf-8")
+        _call(mcp, "distill_transcripts")
+        _wait_until(lambda: conn.execute("SELECT COUNT(*) FROM documents WHERE source='sessions'").fetchone()[0] == 1)
+        _call(mcp, "retry_ingestion")
+        _wait_until(lambda: json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 0)
+
+        content = conn.execute("SELECT content FROM documents WHERE source='sessions'").fetchone()[0]
+        assert content == latest_content
+        state = db.load_transcript_state(conn, str(transcript))
+        assert state["byte_offset"] == len(transcript.read_bytes())
+    finally:
+        conn.close()
+
+
+def test_index_worker_uses_single_job_lookup_and_coalesces_duplicate_snapshots(tmp_path, monkeypatch):
+    import threading
+    from agents_rag import db, searcher, server
+
+    db_path = tmp_path / "cache" / "bookkeeper.db"
+    seed = db.init_db(str(db_path))
+    transcript_dir = tmp_path / "transcripts"
+    transcript_dir.mkdir()
+    def _fmt(body: str) -> str:
+        return f"user:\n\n<user_query>\n{body}\n</user_query>\n\nassistant:\n\nAcknowledged {body}.\n"
+
+    t1 = transcript_dir / "one.txt"
+    t2 = transcript_dir / "two.txt"
+    t1.write_text(_fmt("first transcript v1"), encoding="utf-8")
+    t2.write_text(_fmt("second transcript v1"), encoding="utf-8")
+
+    # Seed three pending snapshots for the same transcript before app startup.
+    for version in ("OLD_SNAPSHOT_1", "OLD_SNAPSHOT_2", "STARTUP_LATEST_3"):
+        db.enqueue_ingestion(seed, [{
+            "source": "sessions",
+            "path": "one.md",
+            "doc_title": "One",
+            "text": version,
+            "full_content": f"user:\n{version}\n",
+            "source_path": str(t1),
+            "source_hash": hashlib.sha256(version.encode()).hexdigest(),
+            "transcript_path": str(t1),
+            "transcript_state": {"byte_offset": len(version), "content_hash": version},
+        }])
+    seed.close()
+
+    embed_calls: list[list[str]] = []
+    reload_count = 0
+    reload_done = threading.Event()
+    block_entered = threading.Event()
+    release_block = threading.Event()
+    t2_latest_entered = threading.Event()
+    release_t2_latest = threading.Event()
+    block_marker = "BLOCK_WORKER_SNAPSHOT"
+
+    def tracking_embed(texts):
+        embed_calls.append(list(texts))
+        if any(block_marker in text for text in texts):
+            block_entered.set()
+            assert release_block.wait(timeout=5.0)
+        if any("T2_LATEST_LIVE" in text for text in texts):
+            t2_latest_entered.set()
+            assert release_t2_latest.wait(timeout=5.0)
+        return _fake_embed(texts)
+
+    real_reload = searcher.Searcher.reload
+
+    def tracking_reload(self):
+        nonlocal reload_count
+        try:
+            return real_reload(self)
+        finally:
+            reload_count += 1
+            reload_done.set()
+
+    def forbid_full_scan(_conn):
+        raise AssertionError("full pending_ingestion scan must not be used in worker/startup/status/retry")
+
+    monkeypatch.setattr(server, "embed_texts", tracking_embed)
+    monkeypatch.setattr(searcher.Searcher, "reload", tracking_reload)
+    monkeypatch.setattr(db, "pending_ingestion", forbid_full_scan)
+
+    mcp = _build_app(tmp_path, {"sessions": {
+        "transcript_dirs": [str(transcript_dir)], "output_dir": str(tmp_path / "sessions"),
+        "watch_interval_minutes": 0,
+    }})
+    conn = db.init_db(str(db_path))
+    try:
+        # Startup coalesces the 3 seeded snapshots into 1 embed + 1 reload.
+        assert reload_done.wait(timeout=5.0)
+        _wait_until(lambda: json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 0)
+        assert len(embed_calls) == 1
+        assert any("STARTUP_LATEST_3" in t for t in embed_calls[0])
+        assert not any("OLD_SNAPSHOT_1" in t or "OLD_SNAPSHOT_2" in t for t in embed_calls[0])
+        assert reload_count == 1
+
+        # Queue two snapshots for t2 while the worker is blocked processing t1.
+        embed_calls.clear()
+        reload_count = 0
+        reload_done.clear()
+        t1.write_text(_fmt(block_marker), encoding="utf-8")
+        t2.write_text(_fmt("T2_SUPERSEDED_LIVE"), encoding="utf-8")
+        _call(mcp, "distill_transcripts")
+        assert block_entered.wait(timeout=5.0)
+
+        t2.write_text(_fmt("T2_LATEST_LIVE"), encoding="utf-8")
+        _call(mcp, "distill_transcripts")
+        release_block.set()
+
+        # Wait until t1 finished and T2_LATEST_LIVE is paused in embed_texts;
+        # no reload may happen while the burst still has queued work.
+        assert t2_latest_entered.wait(timeout=5.0)
+        assert conn.execute(
+            "SELECT 1 FROM documents WHERE source='sessions' AND content LIKE ?",
+            (f"%{block_marker}%",),
+        ).fetchone() is not None
+        assert reload_count == 0
+        assert not reload_done.is_set()
+
+        release_t2_latest.set()
+        assert reload_done.wait(timeout=5.0)
+        _wait_until(lambda: json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 0)
+        # Worker embeds t1 (blocked) + T2_LATEST_LIVE, skipping T2_SUPERSEDED_LIVE,
+        # and reloads the index once when the queued burst drains.
+        all_embedded = "\n".join(text for call in embed_calls for text in call)
+        assert "T2_LATEST_LIVE" in all_embedded
+        assert "T2_SUPERSEDED_LIVE" not in all_embedded
+        assert reload_count == 1
+        assert json.loads(_call(mcp, "retry_ingestion"))["queued"] == 0
+    finally:
+        release_block.set()
+        release_t2_latest.set()
+        conn.close()
+
+
+def test_superseded_in_flight_job_cannot_publish_document_or_checkpoint(tmp_path, sample_transcript, monkeypatch):
+    import threading
+    from agents_rag import db, searcher, server
+
+    transcript = next(sample_transcript.glob("*.txt"))
+    a_entered = threading.Event()
+    release_a = threading.Event()
+    b_failed = threading.Event()
+    block_b = {"fail": True}
+    reload_count = 0
+    reload_done = threading.Event()
+
+    def gated_embed(texts):
+        joined = "\n".join(texts)
+        if "SUPERSEDING_B_MARKER" in joined:
+            if block_b["fail"]:
+                b_failed.set()
+                raise RuntimeError("B temporarily blocked")
+            return _fake_embed(texts)
+        a_entered.set()
+        assert release_a.wait(timeout=5.0)
+        return _fake_embed(texts)
+
+    real_reload = searcher.Searcher.reload
+
+    def tracking_reload(self):
+        nonlocal reload_count
+        try:
+            return real_reload(self)
+        finally:
+            reload_count += 1
+            reload_done.set()
+
+    monkeypatch.setattr(server, "embed_texts", gated_embed)
+    monkeypatch.setattr(searcher.Searcher, "reload", tracking_reload)
+
+    mcp = _build_app(tmp_path, {"sessions": {
+        "transcript_dirs": [str(sample_transcript)], "output_dir": str(tmp_path / "sessions"),
+        "watch_interval_minutes": 0,
+    }})
+    conn = db.init_db(str(tmp_path / "cache" / "bookkeeper.db"))
+    try:
+        # Pause job A inside embed_texts.
+        _call(mcp, "distill_transcripts")
+        assert a_entered.wait(timeout=5.0)
+
+        # Enqueue B and coalesce A to done while A is still in flight.
+        with transcript.open("a", encoding="utf-8") as stream:
+            stream.write("\nSUPERSEDING_B_MARKER\n")
+        latest_content = transcript.read_bytes().decode("utf-8")
+        _call(mcp, "distill_transcripts")
+        _call(mcp, "retry_ingestion")
+
+        # Release A while B fails; wait for both queued B attempts (distill + retry) to drain.
+        release_a.set()
+        assert b_failed.wait(timeout=5.0)
+        _wait_until(lambda: conn.execute("SELECT attempts FROM ingestion_jobs WHERE status='failed'").fetchone() == (2,))
+        assert conn.execute("SELECT COUNT(*) FROM documents WHERE source='sessions'").fetchone()[0] == 0
+        assert db.load_transcript_state(conn, str(transcript)) == {}
+        assert reload_count == 0
+
+        # Once B retries and succeeds, only B's content and checkpoint are published.
+        block_b["fail"] = False
+        assert json.loads(_call(mcp, "retry_ingestion"))["queued"] == 1
+        assert reload_done.wait(timeout=5.0)
+        _wait_until(lambda: json.loads(_call(mcp, "status"))["pending_ingestion_jobs"] == 0)
+        assert conn.execute("SELECT content FROM documents WHERE source='sessions'").fetchone()[0] == latest_content
+        assert db.load_transcript_state(conn, str(transcript))["byte_offset"] == len(transcript.read_bytes())
+        assert reload_count == 1
+    finally:
+        release_a.set()
+        conn.close()
+
+
 def test_server_refuses_legacy_database_upgrade_without_mutating_original(tmp_path):
     import sqlite3
     from agents_rag.server import create_app

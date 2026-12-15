@@ -22,18 +22,30 @@ SCHEMA_VERSION = 1
 
 
 @contextmanager
-def transaction(conn: sqlite3.Connection):
+def transaction(conn: sqlite3.Connection, *, immediate: bool = False):
     """Serialize a complete unit of work; nested writers never commit their caller."""
     with _write_lock:
-        name = "bk_" + uuid4().hex
-        conn.execute(f"SAVEPOINT {name}")
-        try:
-            yield conn
-            conn.execute(f"RELEASE SAVEPOINT {name}")
-        except BaseException:
-            conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
-            conn.execute(f"RELEASE SAVEPOINT {name}")
-            raise
+        if immediate and not conn.in_transaction:
+            # Acquire the write lock up front so SQLite honors busy_timeout instead of
+            # failing immediately on a WAL read-to-write upgrade.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        else:
+            name = "bk_" + uuid4().hex
+            conn.execute(f"SAVEPOINT {name}")
+            try:
+                yield conn
+                conn.execute(f"RELEASE SAVEPOINT {name}")
+            except BaseException:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                conn.execute(f"RELEASE SAVEPOINT {name}")
+                raise
 
 
 def _atomic(fn):
@@ -223,6 +235,19 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if stmt.strip():
             conn.execute(stmt)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_segments_revision ON evidence_segments(revision_id)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS ingestion_latest (
+        identity TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES ingestion_jobs(id),
+        sequence INTEGER NOT NULL
+    )""")
+    if not conn.execute("SELECT 1 FROM ingestion_latest LIMIT 1").fetchone():
+        for job_id, seq, payload in conn.execute(
+            "SELECT id,rowid,payload_json FROM ingestion_jobs WHERE status!='done' ORDER BY rowid"
+        ):
+            for chunk in json.loads(payload):
+                conn.execute(
+                    "INSERT INTO ingestion_latest VALUES (?,?,?) ON CONFLICT(identity) DO UPDATE SET job_id=excluded.job_id,sequence=excluded.sequence",
+                    (_ingestion_identity(chunk), job_id, seq),
+                )
     additions = {
         "documents": [("revision_id", "TEXT"), ("completeness", "TEXT NOT NULL DEFAULT 'legacy_unknown'")],
         "chunks": [("evidence_id", "TEXT"), ("embedding_space_id", "TEXT NOT NULL DEFAULT 'legacy_unknown'")],
@@ -859,25 +884,136 @@ def get_evidence(conn, evidence_id: str) -> dict | None:
     return result
 
 
-@_atomic
+def _canonical_ingestion_payload(chunks: list[dict]) -> str:
+    # Exclude volatile indexed_at so repeated watcher ticks for an unchanged snapshot deduplicate.
+    return json.dumps(
+        [{k: v for k, v in chunk.items() if k != "indexed_at"} for chunk in chunks],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+def _ingestion_winner_sequence(conn, job_id: str, identity: str, *, require_known: bool) -> int | None:
+    row = conn.execute("SELECT rowid,status FROM ingestion_jobs WHERE id=?", (job_id,)).fetchone()
+    if not row:
+        if require_known:
+            raise ValueError("Unknown ingestion job")
+        return None
+    seq, status = row
+    if status == "done":
+        return None
+    head = conn.execute("SELECT sequence FROM ingestion_heads WHERE identity=?", (identity,)).fetchone()
+    if head and head[0] >= seq:
+        return None
+    latest = conn.execute("SELECT sequence FROM ingestion_latest WHERE identity=?", (identity,)).fetchone()
+    if latest and latest[0] > seq:
+        return None
+    return seq
+
+
 def enqueue_ingestion(conn, chunks: list[dict]) -> str:
     payload = json.dumps(chunks, ensure_ascii=False, sort_keys=True)
-    # Same pending snapshot is idempotent, but A -> B -> A is a new event.
-    heads = []
-    for chunk in chunks:
-        row = conn.execute("SELECT job_id FROM ingestion_heads WHERE identity=?",
-                           (_ingestion_identity(chunk),)).fetchone()
-        heads.append(row[0] if row else None)
-    identity = _digest([payload,heads])
-    conn.execute("INSERT OR IGNORE INTO ingestion_jobs(id,payload_json,created_at) VALUES (?,?,?)",
-                 (identity,payload,_now()))
-    return identity
+    canonical = _canonical_ingestion_payload(chunks)
+    identities = [_ingestion_identity(chunk) for chunk in chunks]
+    # Reuse only the current latest still-pending snapshot; pending or accepted A -> B -> A is a new event.
+    with transaction(conn, immediate=True):
+        latest_rows = [
+            conn.execute("SELECT job_id FROM ingestion_latest WHERE identity=?", (ident,)).fetchone()
+            for ident in identities
+        ]
+        latest_ids = [row[0] if row else None for row in latest_rows]
+        if latest_ids and latest_ids[0] is not None and all(jid == latest_ids[0] for jid in latest_ids):
+            existing = conn.execute(
+                "SELECT payload_json,status FROM ingestion_jobs WHERE id=?",
+                (latest_ids[0],),
+            ).fetchone()
+            if existing and existing[1] != "done" and _canonical_ingestion_payload(json.loads(existing[0])) == canonical:
+                return latest_ids[0]
+        heads = []
+        for ident in identities:
+            row = conn.execute("SELECT job_id FROM ingestion_heads WHERE identity=?", (ident,)).fetchone()
+            heads.append(row[0] if row else None)
+        job_id = _digest([canonical, heads, latest_ids])
+        conn.execute(
+            "INSERT OR IGNORE INTO ingestion_jobs(id,payload_json,created_at) VALUES (?,?,?)",
+            (job_id, payload, _now()),
+        )
+        seq = conn.execute("SELECT rowid FROM ingestion_jobs WHERE id=?", (job_id,)).fetchone()[0]
+        for ident in set(identities):
+            conn.execute(
+                """INSERT INTO ingestion_latest(identity,job_id,sequence) VALUES (?,?,?)
+                   ON CONFLICT(identity) DO UPDATE SET job_id=excluded.job_id,sequence=excluded.sequence
+                   WHERE excluded.sequence >= ingestion_latest.sequence""",
+                (ident, job_id, seq),
+            )
+        return job_id
 
 
 def pending_ingestion(conn) -> list[dict]:
     with _write_lock:
         rows = conn.execute("SELECT id,payload_json FROM ingestion_jobs WHERE status!='done' ORDER BY rowid").fetchall()
     return [{"id": r[0], "chunks": json.loads(r[1])} for r in rows]
+
+
+def get_pending_ingestion(conn, job_id: str) -> dict | None:
+    with _write_lock:
+        row = conn.execute(
+            "SELECT id,payload_json FROM ingestion_jobs WHERE id=? AND status!='done'",
+            (job_id,),
+        ).fetchone()
+    return {"id": row[0], "chunks": json.loads(row[1])} if row else None
+
+
+def count_pending_ingestion(conn) -> int:
+    with _write_lock:
+        return conn.execute("SELECT COUNT(*) FROM ingestion_jobs WHERE status!='done'").fetchone()[0]
+
+
+def is_ingestion_superseded(conn, job_id: str, chunk: dict) -> bool:
+    identity = _ingestion_identity(chunk)
+    with _write_lock:
+        return _ingestion_winner_sequence(conn, job_id, identity, require_known=False) is None
+
+
+def coalesce_pending_ingestion(conn) -> list[str]:
+    """Mark superseded pending jobs done and return active job IDs in sequence order."""
+    with transaction(conn, immediate=True):
+        heads = dict(conn.execute("SELECT identity,sequence FROM ingestion_heads").fetchall())
+        latest = dict(conn.execute("SELECT identity,sequence FROM ingestion_latest").fetchall())
+        jobs: list[tuple[str, int, set[str]]] = []
+        discovered: dict[str, tuple[str, int]] = {}
+        for job_id, seq, payload in conn.execute(
+            "SELECT id,rowid,payload_json FROM ingestion_jobs WHERE status!='done' ORDER BY rowid"
+        ):
+            identities = {_ingestion_identity(chunk) for chunk in json.loads(payload)}
+            jobs.append((job_id, seq, identities))
+            for ident in identities:
+                if seq > latest.get(ident, 0):
+                    latest[ident] = seq
+                    discovered[ident] = (job_id, seq)
+        if discovered:
+            conn.executemany(
+                """INSERT INTO ingestion_latest(identity,job_id,sequence) VALUES (?,?,?)
+                   ON CONFLICT(identity) DO UPDATE SET job_id=excluded.job_id,sequence=excluded.sequence
+                   WHERE excluded.sequence >= ingestion_latest.sequence""",
+                [(ident, jid, seq) for ident, (jid, seq) in discovered.items()],
+            )
+        active: list[str] = []
+        superseded: list[tuple[str]] = []
+        for job_id, seq, identities in jobs:
+            if identities and all(
+                latest.get(ident, 0) > seq or heads.get(ident, 0) >= seq
+                for ident in identities
+            ):
+                superseded.append((job_id,))
+            else:
+                active.append(job_id)
+        if superseded:
+            conn.executemany(
+                "UPDATE ingestion_jobs SET status='done',error=NULL WHERE id=?",
+                superseded,
+            )
+        return active
 
 
 def _ingestion_identity(chunk):
@@ -889,21 +1025,27 @@ def _ingestion_identity(chunk):
 def accept_ingestion(conn, job_id: str, chunk: dict) -> bool:
     """Reserve an ordered live projection inside the caller's evidence transaction."""
     identity = _ingestion_identity(chunk)
-    sequence = conn.execute("SELECT rowid FROM ingestion_jobs WHERE id=?", (job_id,)).fetchone()
-    if not sequence:
-        raise ValueError("Unknown ingestion job")
-    head = conn.execute("SELECT sequence FROM ingestion_heads WHERE identity=?", (identity,)).fetchone()
-    if head and head[0] >= sequence[0]:
+    sequence = _ingestion_winner_sequence(conn, job_id, identity, require_known=True)
+    if sequence is None:
         return False
     conn.execute("INSERT INTO ingestion_heads VALUES (?,?,?) ON CONFLICT(identity) DO UPDATE SET job_id=excluded.job_id,sequence=excluded.sequence",
-                 (identity,job_id,sequence[0]))
+                 (identity,job_id,sequence))
     return True
 
 
 @_atomic
 def finish_ingestion(conn, job_id: str, error: str | None = None):
-    conn.execute("UPDATE ingestion_jobs SET status=?,attempts=attempts+1,error=? WHERE id=?",
-                 ("failed" if error else "done", error, job_id))
+    if error:
+        # Never resurrect a job that was already coalesced to done while in flight.
+        conn.execute(
+            "UPDATE ingestion_jobs SET status='failed',attempts=attempts+1,error=? WHERE id=? AND status!='done'",
+            (error, job_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE ingestion_jobs SET status='done',attempts=attempts+1,error=NULL WHERE id=?",
+            (job_id,),
+        )
 
 
 @_atomic
