@@ -38,7 +38,7 @@ _model_lock = threading.Lock()
 # Serialises model.encode() and model.tokenizer access. PyTorch's MPS backend
 # is not thread-safe (concurrent encode() segfaults), and HuggingFace's Rust
 # fast tokenizer raises RuntimeError("Already borrowed") on concurrent access.
-_encode_lock = threading.RLock()
+_encode_lock = threading.Lock()
 
 
 def _get_model():
@@ -82,9 +82,9 @@ def embedding_token_budget():
 def embed_texts(texts: list[str]) -> np.ndarray:
     model = _get_model()
     count, limit = embedding_token_budget()
+    if any(count(text) > limit for text in texts):
+        raise ValueError("Embedding input exceeds model token budget; split evidence before embedding")
     with _encode_lock:
-        if any(count(text) > limit for text in texts):
-            raise ValueError("Embedding input exceeds model token budget; split evidence before embedding")
         return model.encode(texts, show_progress_bar=False, convert_to_numpy=True)
 
 

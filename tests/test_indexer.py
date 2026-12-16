@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -176,30 +175,42 @@ def test_concurrent_token_budget_and_embed_texts_serialize_tokenizer(monkeypatch
     assert limit == 512
 
     barrier = threading.Barrier(6)
+    results: list[object] = [None] * 6
+    errors: list[BaseException] = []
 
-    def _run_count(i: int) -> int:
-        barrier.wait(timeout=5)
-        total = 0
-        for _ in range(10):
-            total += count(f"chunk {i} text body")
-        return total
+    def _run_count(slot: int, i: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            total = 0
+            for _ in range(10):
+                total += count(f"chunk {i} text body")
+            results[slot] = total
+        except BaseException as exc:
+            errors.append(exc)
 
-    def _run_embed(i: int) -> tuple[int, int]:
-        barrier.wait(timeout=5)
-        for _ in range(10):
-            vecs = indexer.embed_texts([f"query {i} text"])
-        return vecs.shape
+    def _run_embed(slot: int, i: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(10):
+                vecs = indexer.embed_texts([f"query {i} text"])
+            results[slot] = vecs.shape
+        except BaseException as exc:
+            errors.append(exc)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [
-            pool.submit(_run_count, 0),
-            pool.submit(_run_count, 1),
-            pool.submit(_run_count, 2),
-            pool.submit(_run_embed, 0),
-            pool.submit(_run_embed, 1),
-            pool.submit(_run_embed, 2),
-        ]
-        results = [f.result(timeout=15) for f in futures]
+    threads = [
+        threading.Thread(target=_run_count, args=(0, 0), daemon=True),
+        threading.Thread(target=_run_count, args=(1, 1), daemon=True),
+        threading.Thread(target=_run_count, args=(2, 2), daemon=True),
+        threading.Thread(target=_run_embed, args=(3, 0), daemon=True),
+        threading.Thread(target=_run_embed, args=(4, 1), daemon=True),
+        threading.Thread(target=_run_embed, args=(5, 2), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+        assert not t.is_alive(), "Worker thread timed out (possible deadlock on _encode_lock)"
 
+    assert not errors, f"Concurrent tokenizer/embed raised: {errors}"
     assert results[:3] == [40, 40, 40]
     assert results[3:] == [(1, 4), (1, 4), (1, 4)]
