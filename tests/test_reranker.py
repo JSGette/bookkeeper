@@ -138,8 +138,9 @@ def test_get_reranker_caches_on_failure():
     assert call_count["n"] == 1
 
 
-def test_rerank_serializes_concurrent_predict_calls():
+def test_rerank_serializes_concurrent_predict_calls(monkeypatch):
     """Concurrent rerank() calls must not overlap inside non-reentrant CrossEncoder.predict."""
+    monkeypatch.setattr(reranker, "_predict_lock", threading.Lock())
     borrow_guard = threading.Lock()
 
     class _NonReentrantReranker:

@@ -168,6 +168,7 @@ def test_concurrent_token_budget_and_embed_texts_serialize_tokenizer(monkeypatch
                 self.tokenizer.encode(text, add_special_tokens=True)
             return np.ones((len(texts), 4), dtype=np.float32)
 
+    monkeypatch.setattr(indexer, "_encode_lock", threading.Lock())
     monkeypatch.setattr(indexer, "embedding_token_budget", _REAL_EMBEDDING_TOKEN_BUDGET)
     monkeypatch.setattr(indexer, "_get_model", lambda: _FakeModel())
 
