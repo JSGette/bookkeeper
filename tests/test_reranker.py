@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -134,3 +137,36 @@ def test_get_reranker_caches_on_failure():
 
     # Only one attempt — flag sticks.
     assert call_count["n"] == 1
+
+
+def test_rerank_serializes_concurrent_predict_calls():
+    """Concurrent rerank() calls must not overlap inside non-reentrant CrossEncoder.predict."""
+    borrow_guard = threading.Lock()
+
+    class _NonReentrantReranker:
+        def predict(self, pairs, show_progress_bar=False, convert_to_numpy=True):
+            if not borrow_guard.acquire(blocking=False):
+                raise RuntimeError("Already borrowed")
+            try:
+                time.sleep(0.002)
+                return np.full(len(pairs), 0.75, dtype=np.float32)
+            finally:
+                borrow_guard.release()
+
+    barrier = threading.Barrier(4)
+
+    def _call(i: int):
+        barrier.wait(timeout=5)
+        out = []
+        for _ in range(8):
+            scores = reranker.rerank(f"q{i}", ["p1", "p2"])
+            assert scores is not None
+            out.append(scores.tolist())
+        return out
+
+    with patch.object(reranker, "_get_reranker", return_value=_NonReentrantReranker()):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = [f.result(timeout=15) for f in [pool.submit(_call, i) for i in range(4)]]
+
+    assert len(results) == 4
+    assert all(len(r) == 8 for r in results)

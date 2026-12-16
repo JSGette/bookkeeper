@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
+from agents_rag import indexer
 from agents_rag.db import load_all_chunks, upsert_chunks, upsert_document
 from agents_rag.indexer import (
     _mtime_changed_files,
     reindex_source,
 )
 from tests.conftest import make_source_cfg
+
+# Capture before conftest's autouse offline_tokenizer_budget patches it.
+_REAL_EMBEDDING_TOKEN_BUDGET = indexer.embedding_token_budget
 
 
 def _fake_embed(texts: list[str]) -> np.ndarray:
@@ -133,3 +140,66 @@ def test_reindex_source_delta(mock_embed, doc_tree: Path, tmp_db):
     assert changed2 is True
     assert vecs2.shape[0] == len(meta2)
     assert abs(len(meta2) - original_count) <= 2
+
+
+# ---------------------------------------------------------------------------
+# Concurrent tokenizer / encode thread-safety
+# ---------------------------------------------------------------------------
+
+def test_concurrent_token_budget_and_embed_texts_serialize_tokenizer(monkeypatch):
+    """Fast tokenizers raise RuntimeError('Already borrowed') on concurrent entry."""
+    borrow_guard = threading.Lock()
+
+    class _NonReentrantTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            if not borrow_guard.acquire(blocking=False):
+                raise RuntimeError("Already borrowed")
+            try:
+                time.sleep(0.002)
+                return text.split()
+            finally:
+                borrow_guard.release()
+
+    class _FakeModel:
+        max_seq_length = 512
+        tokenizer = _NonReentrantTokenizer()
+
+        def encode(self, texts, show_progress_bar=False, convert_to_numpy=True):
+            for text in texts:
+                self.tokenizer.encode(text, add_special_tokens=True)
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    monkeypatch.setattr(indexer, "embedding_token_budget", _REAL_EMBEDDING_TOKEN_BUDGET)
+    monkeypatch.setattr(indexer, "_get_model", lambda: _FakeModel())
+
+    count, limit = indexer.embedding_token_budget()
+    assert limit == 512
+
+    barrier = threading.Barrier(6)
+
+    def _run_count(i: int) -> int:
+        barrier.wait(timeout=5)
+        total = 0
+        for _ in range(10):
+            total += count(f"chunk {i} text body")
+        return total
+
+    def _run_embed(i: int) -> tuple[int, int]:
+        barrier.wait(timeout=5)
+        for _ in range(10):
+            vecs = indexer.embed_texts([f"query {i} text"])
+        return vecs.shape
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(_run_count, 0),
+            pool.submit(_run_count, 1),
+            pool.submit(_run_count, 2),
+            pool.submit(_run_embed, 0),
+            pool.submit(_run_embed, 1),
+            pool.submit(_run_embed, 2),
+        ]
+        results = [f.result(timeout=15) for f in futures]
+
+    assert results[:3] == [40, 40, 40]
+    assert results[3:] == [(1, 4), (1, 4), (1, 4)]

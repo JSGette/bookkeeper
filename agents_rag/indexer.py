@@ -35,13 +35,10 @@ _model = None
 # Cursor window) each instantiate their own model, leak loky semaphores,
 # and have been observed to segfault.
 _model_lock = threading.Lock()
-# Serialises model.encode(). PyTorch's MPS backend is not thread-safe;
-# concurrent encode() from multiple HTTP worker threads segfaults in
-# native code (verified: exit 139 with 8 concurrent workers). One lock
-# also keeps CUDA streams sane and prevents oversubscribing the CPU
-# inference path. Per-call cost dominates anyway (~30-50ms), so the
-# serialisation tax is negligible compared to the search itself.
-_encode_lock = threading.Lock()
+# Serialises model.encode() and model.tokenizer access. PyTorch's MPS backend
+# is not thread-safe (concurrent encode() segfaults), and HuggingFace's Rust
+# fast tokenizer raises RuntimeError("Already borrowed") on concurrent access.
+_encode_lock = threading.RLock()
 
 
 def _get_model():
@@ -76,15 +73,18 @@ def embedding_config() -> dict:
 
 def embedding_token_budget():
     model = _get_model()
-    return (lambda text: len(model.tokenizer.encode(text, add_special_tokens=True))), int(model.max_seq_length)
+    def _count(text: str) -> int:
+        with _encode_lock:
+            return len(model.tokenizer.encode(text, add_special_tokens=True))
+    return _count, int(model.max_seq_length)
 
 
 def embed_texts(texts: list[str]) -> np.ndarray:
     model = _get_model()
     count, limit = embedding_token_budget()
-    if any(count(text) > limit for text in texts):
-        raise ValueError("Embedding input exceeds model token budget; split evidence before embedding")
     with _encode_lock:
+        if any(count(text) > limit for text in texts):
+            raise ValueError("Embedding input exceeds model token budget; split evidence before embedding")
         return model.encode(texts, show_progress_bar=False, convert_to_numpy=True)
 
 
