@@ -24,6 +24,8 @@ _model = None
 _model_name_loaded: str | None = None
 _model_load_failed = False
 _model_lock = threading.Lock()
+# Serialises CrossEncoder.predict(); HuggingFace's fast tokenizer and MPS are not thread-safe.
+_predict_lock = threading.Lock()
 
 
 def _get_reranker(model_name: str):
@@ -78,7 +80,8 @@ def rerank(
         return None
     try:
         pairs = [(query, p) for p in passages]
-        predictions = model.predict(pairs, show_progress_bar=False, convert_to_numpy=True)
+        with _predict_lock:
+            predictions = model.predict(pairs, show_progress_bar=False, convert_to_numpy=True)
         scores = np.asarray(predictions, dtype=np.float32)
         if scores.shape != (len(passages),):
             raise ValueError("Expected one relevance score per passage")
